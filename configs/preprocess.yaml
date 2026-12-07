@@ -1,0 +1,40 @@
+# ---------------------------------------------------------------
+# Module 1 configuration: dataset preparation + preprocessing
+# Relative paths are resolved from the project root.
+# ---------------------------------------------------------------
+paths:
+  icbhi_dir: data/raw//ICBHI
+  sprsound_dir: data/raw/SPRSound
+  processed_dir: data/processed
+
+audio:
+  target_sr: 16000          # resampling rate (Hz)
+  duration_sec: 8.0         # fixed input length (seconds)
+  pad_mode: circular        # circular | zero   (used when segment < duration)
+  truncate_mode: start      # start | center    (used when segment > duration)
+  normalize: peak           # peak | zscore | none
+  min_segment_sec: 0.05     # segments shorter than this are skipped
+  dtype: float32            # float32 | float16 (float16 halves disk usage)
+
+icbhi:
+  # Official patient-wise 60/40 split file shipped with the ICBHI database.
+  # It is searched for anywhere inside paths.icbhi_dir.
+  split_file_name: ICBHI_challenge_train_test.txt
+  # Used ONLY if the official split file is missing (patient-wise random split):
+  fallback_train_ratio: 0.6
+  fallback_seed: 42
+
+sprsound:
+  # SPRSound: train = BioCAS2022 train set; tests are the official challenge test sets.
+  # Remove any split you do not have / do not need.
+  splits:
+    train:
+      wav_dir: BioCAS2022/train2022_wav
+      json_dir: BioCAS2022/train2022_json
+    test2022:
+      wav_dir: BioCAS2022/test2022_wav
+      json_dir: BioCAS2022/test2022_json
+    test2023:
+      wav_dir: BioCAS2023/test2023_wav
+      json_dir: BioCAS2023/test2023_json
+  levels: [event, record]    # event = Task 1-x ; record = Task 2-x

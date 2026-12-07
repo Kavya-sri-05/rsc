@@ -1,0 +1,46 @@
+# ---------- Data (never commit datasets or processed arrays) ----------
+data/raw/ICBHI/*
+data/raw/SPRSound/*
+data/processed/*
+!data/raw/ICBHI/.gitkeep
+!data/raw/SPRSound/.gitkeep
+!data/processed/.gitkeep
+*.wav
+*.npy
+*.npz
+*.zip
+*.7z
+
+# ---------- Python ----------
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# ---------- Virtual environments ----------
+.venv/
+venv/
+env/
+
+# ---------- Jupyter ----------
+.ipynb_checkpoints/
+
+# ---------- Editors / OS ----------
+.vscode/*
+!.vscode/settings.json
+.idea/
+.DS_Store
+Thumbs.db
+
+# ---------- Future training artefacts ----------
+checkpoints/
+runs/
+logs/
+wandb/
+*.pt
+*.pth
+*.ckpt
