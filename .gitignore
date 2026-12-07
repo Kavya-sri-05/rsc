@@ -1,10 +1,7 @@
 # ---------- Data (never commit datasets or processed arrays) ----------
-data/raw/ICBHI/*
-data/raw/SPRSound/*
-data/processed/*
-!data/raw/ICBHI/.gitkeep
-!data/raw/SPRSound/.gitkeep
-!data/processed/.gitkeep
+/data/**
+!/data/**/
+!/data/**/.gitkeep
 *.wav
 *.npy
 *.npz
