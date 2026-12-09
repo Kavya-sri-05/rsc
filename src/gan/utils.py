@@ -106,3 +106,15 @@ def available_commit_gb() -> float | None:
     st = MEMSTAT(); st.dwLength = ctypes.sizeof(MEMSTAT)
     ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st))
     return st.ullAvailPageFile / 2**30
+
+
+def keep_system_awake(enable: bool = True) -> bool:
+    """Ask Windows not to enter sleep / Modern Standby while this process runs (released
+    automatically when the process exits). Does not change system power settings.
+    Returns True if the request was accepted. Two standby periods stalled an earlier run."""
+    if os.name != "nt":
+        return False
+    import ctypes
+    ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
+    flags = ES_CONTINUOUS | (ES_SYSTEM_REQUIRED if enable else 0)
+    return bool(ctypes.windll.kernel32.SetThreadExecutionState(flags))

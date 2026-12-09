@@ -383,3 +383,86 @@ def test_tonal_excess_detects_stationary_lines():
     noise = rng.standard_normal(128000)
     banded = noise + 3 * sum(np.sin(2 * np.pi * f * t) for f in (500, 1500, 3000))
     assert tonal_excess_db(banded) > tonal_excess_db(noise) + 10
+
+
+# ----------------------------------------------------------------------------- auxiliary classifier
+def _tiny_c(**kw):
+    return ConditionalCritic(4, (4, 8, 16), 5, 4, 1, L, **kw)
+
+
+def test_aux_head_shapes_and_default_off():
+    c = _tiny_c(aux_head=True)
+    score, logits = c.forward_with_aux(torch.randn(3, 1, L), torch.tensor([0, 1, 2]))
+    assert score.shape == (3,) and logits.shape == (3, 4)
+    plain = _tiny_c()
+    assert not plain.has_aux and not any(k.startswith("aux") for k in plain.state_dict())
+    with pytest.raises(RuntimeError):
+        plain.forward_with_aux(torch.randn(1, 1, L), torch.tensor([0]))
+    # head is extra: the original critic weights load into the aux critic unchanged
+    missing, unexpected = c.load_state_dict(plain.state_dict(), strict=False)
+    assert not unexpected and set(missing) == {"aux.weight", "aux.bias"}
+
+
+def test_critic_aux_term_uses_real_samples_only():
+    torch.manual_seed(0)
+    c = _tiny_c(aux_head=True).eval()            # eval: phase shuffle off -> deterministic
+    real, fake = torch.randn(4, 1, L), torch.randn(4, 1, L)
+    y = torch.tensor([0, 1, 2, 3])
+    loss, stats = critic_loss(c, real, fake, y, 10.0, aux_weight=1.0)
+    loss.backward()
+    g_full = c.aux.weight.grad.clone()
+    c.zero_grad()
+    torch.nn.functional.cross_entropy(c.forward_with_aux(real, y)[1], y).backward()
+    assert torch.allclose(g_full, c.aux.weight.grad, atol=1e-6)   # fakes do not train the head
+    assert {"aux_real_ce", "aux_real_acc"} <= set(stats)
+
+
+def test_generator_receives_class_gradient_through_fakes():
+    from src.gan.losses import generator_loss_aux
+    torch.manual_seed(0)
+    g, c = _tiny_g(), _tiny_c(aux_head=True)
+    c.requires_grad_(False)                       # critic frozen during the G step
+    y = torch.tensor([0, 1, 2, 3])
+    fake = g(torch.randn(4, 8), y)
+    loss, stats = generator_loss_aux(c, fake, y, aux_weight=1.0)
+    loss.backward()
+    assert all(p.grad is not None for p in g.parameters())
+    assert all(p.grad is None for p in c.parameters())
+    # the CE term alone carries a non-zero gradient into the generator
+    g.zero_grad()
+    fake = g(torch.randn(4, 8), y)
+    torch.nn.functional.cross_entropy(c.forward_with_aux(fake, y)[1], y).backward()
+    assert sum(p.grad.abs().sum() for p in g.parameters()) > 0
+    assert {"g_adv", "aux_fake_ce", "aux_fake_acc"} <= set(stats)
+
+
+def test_train_with_aux_logs_and_resumes_exactly(fake_data):
+    from src.gan.train import train
+    cfg = tiny_cfg(fake_data)
+    cfg["model"]["aux_head"] = True
+    cfg["train"].update(aux_weight=1.0, lr_d=5e-5, ema_warmup=True)
+    build_splits(cfg)
+    full = copy.deepcopy(cfg); full["train"]["max_steps"] = 4
+    train(full, "aux_full")
+    part = copy.deepcopy(cfg); part["train"]["max_steps"] = 2
+    train(part, "aux_res")
+    train(full, "aux_res", resume="auto")
+    a = torch.load(fake_data / "ckpt" / "aux_full" / "last.pt", weights_only=False)
+    b = torch.load(fake_data / "ckpt" / "aux_res" / "last.pt", weights_only=False)
+    for part_name in ("generator", "critic", "generator_ema"):
+        for k in a[part_name]:
+            assert torch.allclose(a[part_name][k], b[part_name][k], atol=1e-6), (part_name, k)
+    assert "aux.weight" in a["critic"]
+    log = pd.read_csv(fake_data / "runs" / "aux_res" / "train_log.csv")
+    assert {"aux_real_acc", "aux_fake_acc", "g_adv"} <= set(log.columns)
+    assert np.isfinite(log.select_dtypes("number").to_numpy()).all()
+
+
+def test_aux_enabled_with_zero_weight_rejected(fake_data):
+    from src.gan.train import train
+    cfg = tiny_cfg(fake_data)
+    cfg["model"]["aux_head"] = True
+    cfg["train"]["aux_weight"] = 0.0
+    build_splits(cfg)
+    with pytest.raises(ValueError):
+        train(cfg, "bad")

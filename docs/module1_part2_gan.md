@@ -183,3 +183,24 @@ any work; the page file is on a nearly full system drive and cannot grow. Runnin
 evaluation in one long-lived process exhausted the commit limit once. `src/gan/run_experiments.py`
 therefore runs every training and evaluation in a separate process and checks free commit and disk
 space before each step.
+
+## 10. Auxiliary classification loss (AC-GAN term), 500 steps
+
+Single added factor on the critic-lr-5e-5 + EMA warm-up base: `model.aux_head=true`,
+`train.aux_weight=1.0` (head on time-mean-pooled critic features; critic CE on real samples only;
+generator CE on generated samples through the frozen critic). Run `aux_lrd5_w1`.
+
+| Run (raw G, 500 steps) | CNN bal. acc. | label swap | diversity | Frechet | periodicity | tonal dB | centroid Hz |
+|---|---|---|---|---|---|---|---|
+| control: critic lr 5e-5 | 0.36 | 0.30 | 0.18 | 35 | 0.44 | 6.2 | 27 |
+| control: replicate | 0.25 | 0.25 | 0.16 | 44 | 0.40 | 5.0 | 29 |
+| + auxiliary loss (w = 1.0) | 0.25 | 0.25 | 0.25 | 34 | 0.26 | 5.1 | 50 |
+
+Screening gate (bal. acc >= 0.35, swap >= 0.35, diversity >= 0.15, periodicity >= 0.35): failed.
+The critic's auxiliary head stayed at chance on real training batches for all 500 steps
+(accuracy 0.24-0.25, CE ~1.42 vs ln 4 = 1.39), while adversarial/gradient-penalty terms were
+O(10^2). Class-specific analysis (`src/gan/class_analysis.py`): a device probe trained on real
+GAN-train reaches 0.91 balanced accuracy on real validation, but predicts the same device for every
+synthetic class (no device shortcut); mean-spectrum class matching is not a valid class test on
+ICBHI (real validation vs real train also matches only 1/4 classes); synthetic clips are dominated
+by low-frequency content (centroid 21-123 Hz vs 214 Hz real).

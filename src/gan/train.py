@@ -21,7 +21,8 @@ from pathlib import Path
 import numpy as np
 import yaml
 
-from .utils import config_hash, load_gan_config, project_path, seed_everything
+from .utils import (config_hash, keep_system_awake, load_gan_config, project_path,
+                    seed_everything)
 
 
 def configure_cache_dirs(cfg: dict) -> None:
@@ -111,10 +112,12 @@ def _save_samples(g_ema, fixed_z, fixed_y, classes, sr, out_dir: Path, step: int
 
 def train(cfg: dict, run_name: str, resume: str | None = None) -> dict:
     configure_cache_dirs(cfg)
+    if cfg.get("runtime", {}).get("prevent_sleep", True):
+        keep_system_awake(True)
     import torch
 
     from .dataset import assert_training_only, make_loader
-    from .losses import critic_loss, generator_loss
+    from .losses import critic_loss, generator_loss, generator_loss_aux
     from .models import build_models, count_params
     from .splits import load_split, official_partition_patients
     from ..config import load_config as load_preprocess_config
@@ -192,6 +195,12 @@ def train(cfg: dict, run_name: str, resume: str | None = None) -> dict:
               "d_input_grad_norm", "d_param_grad_norm", "g_param_grad_norm",
               "fake_rms", "fake_abs_max", "fake_sat_frac", "real_rms",
               "sec_per_step", "max_mem_alloc_mb", "max_mem_reserved_mb"]
+    aux_weight = float(t.get("aux_weight", 1.0)) if c.has_aux else 0.0
+    if c.has_aux and aux_weight <= 0:
+        raise ValueError("model.aux_head is enabled but train.aux_weight <= 0")
+    if aux_weight > 0:
+        fields = fields[:-3] + ["aux_real_ce", "aux_real_acc", "g_adv", "aux_fake_ce",
+                                "aux_fake_acc"] + fields[-3:]
     if log_path.exists():                     # drop rows beyond the resumed step
         with open(log_path, newline="") as f:
             rows = [r for r in csv.DictReader(f) if int(r["step"]) <= step]
@@ -234,7 +243,7 @@ def train(cfg: dict, run_name: str, resume: str | None = None) -> dict:
                 real, y = real.to(device, non_blocking=True), y.to(device, non_blocking=True)
                 with torch.no_grad():
                     fake = g(g.sample_latent(real.size(0), device), y)
-                loss_c, stats = critic_loss(c, real, fake, y, gp_lambda)
+                loss_c, stats = critic_loss(c, real, fake, y, gp_lambda, aux_weight)
                 opt_c.zero_grad(set_to_none=True)
                 loss_c.backward()
                 stats["d_param_grad_norm"] = _grad_norm(c)
@@ -244,10 +253,13 @@ def train(cfg: dict, run_name: str, resume: str | None = None) -> dict:
 
             c.requires_grad_(False)
             fake = g(g.sample_latent(y.size(0), device), y)
-            loss_g = generator_loss(c, fake, y)
+            if aux_weight > 0:          # adversarial + class-prediction gradient via fakes
+                loss_g, aux_g = generator_loss_aux(c, fake, y, aux_weight)
+            else:
+                loss_g, aux_g = generator_loss(c, fake, y), {}
             opt_g.zero_grad(set_to_none=True)
             loss_g.backward()
-            g_stats = {"g_loss": loss_g.item(), "g_param_grad_norm": _grad_norm(g)}
+            g_stats = {"g_loss": loss_g.item(), "g_param_grad_norm": _grad_norm(g), **aux_g}
             opt_g.step()
             c.requires_grad_(True)
             # EMA warm-up: decay_t = min(decay, (1+t)/(10+t)) so early averages are not

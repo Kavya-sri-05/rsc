@@ -89,7 +89,9 @@ def run_group(group: str, only: list[str] | None = None, force: bool = False,
             if not ok:
                 print("STOP: insufficient resources"); break
             print(f"[{name}] training: {ex.get('factor')}")
-            rc = _run(["src.gan.train", *cfg_args, "--run-name", name, "--set", *sets], log)
+            # resume from checkpoints/<run>/last.pt if a previous attempt was interrupted
+            resume = [] if force else ["--resume", "auto"]
+            rc = _run(["src.gan.train", *cfg_args, "--run-name", name, *resume, "--set", *sets], log)
             if rc != 0:
                 status = f"training exited with code {rc} (see {log.name})"
         if not final.exists():
@@ -103,11 +105,14 @@ def run_group(group: str, only: list[str] | None = None, force: bool = False,
         if not ok:
             print("STOP: insufficient resources"); break
         gens = ex.get("generators", ["raw"])
+        suffix = ex.get("eval_suffix", "")
         rc = _run(["src.gan.evaluate", *cfg_args, "--run-name", name, "--checkpoint", str(final),
-                   "--generators", *gens, "--set", *sets], log)
+                   "--generators", *gens, "--set", *sets,
+                   *(["--out-suffix", suffix] if suffix else [])], log)
         step = int(cfg["train"]["max_steps"])
         for gname in gens:
-            mpath = project_path(cfg["train"]["out_dir"]) / name / f"eval_s{step:07d}_{gname}" / "metrics.json"
+            mpath = project_path(cfg["train"]["out_dir"]) / name / \
+                f"eval_s{step:07d}_{gname}{'_' + suffix if suffix else ''}" / "metrics.json"
             if rc != 0 or not mpath.exists():
                 row = {"group": group, "name": name, "gen": gname, "factor": ex.get("factor"),
                        "status": f"evaluation exited with code {rc}"}

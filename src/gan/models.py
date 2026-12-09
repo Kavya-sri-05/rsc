@@ -117,9 +117,13 @@ class ConditionalGenerator(nn.Module):
 class ConditionalCritic(nn.Module):
     def __init__(self, n_classes: int, channels: tuple[int, ...] = (16, 32, 64, 128, 256),
                  kernel_size: int = 25, stride: int = 4, phase_shuffle: int = 2,
-                 sample_len: int = 128000, pool: str = "flatten"):
+                 sample_len: int = 128000, pool: str = "flatten", aux_head: bool = False):
         """pool: "flatten" (original; phi = all C x T features, dim 32000 by default) |
-        "mean" (phi = time-averaged features, dim C) - far fewer projection parameters."""
+        "mean" (phi = time-averaged features, dim C) - far fewer projection parameters.
+
+        aux_head: add an auxiliary class-prediction head (AC-GAN style) on the TIME-MEAN-POOLED
+        final critic features (shift-invariant), sharing the critic trunk. Off by default;
+        when off the module and its parameter names are identical to the original critic."""
         super().__init__()
         if pool not in ("flatten", "mean"):
             raise ValueError(f"pool must be flatten|mean, got {pool}")
@@ -138,11 +142,26 @@ class ConditionalCritic(nn.Module):
         self.fc = nn.Linear(self.feat_dim, 1)
         self.proj = nn.Embedding(n_classes, self.feat_dim)
         nn.init.normal_(self.proj.weight, std=1.0 / math.sqrt(self.feat_dim))
+        if aux_head:
+            self.aux = nn.Linear(c_in, n_classes)
 
-    def forward(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-        h = self.body(x)
+    @property
+    def has_aux(self) -> bool:
+        return hasattr(self, "aux")
+
+    def _score(self, h: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
         phi = h.flatten(1) if self.pool == "flatten" else h.mean(-1)
         return self.fc(phi).squeeze(1) + (self.proj(y) * phi).sum(1)       # (B,)
+
+    def forward(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        return self._score(self.body(x), y)
+
+    def forward_with_aux(self, x: torch.Tensor, y: torch.Tensor):
+        """(critic score (B,), auxiliary class logits (B, n_classes)) from ONE trunk pass."""
+        if not self.has_aux:
+            raise RuntimeError("Critic was built without an auxiliary head")
+        h = self.body(x)
+        return self._score(h, y), self.aux(h.mean(-1))
 
 
 def build_models(cfg: dict) -> tuple[ConditionalGenerator, ConditionalCritic]:
@@ -153,7 +172,8 @@ def build_models(cfg: dict) -> tuple[ConditionalGenerator, ConditionalCritic]:
                              m.get("g_upsample_mode", "nearest"), m.get("g_cond", "input"),
                              int(m.get("post_filter", 0)))
     c = ConditionalCritic(n_classes, tuple(m["d_channels"]), m["kernel_size"], m["upsample"],
-                          m["phase_shuffle"], sample_len, m.get("d_pool", "flatten"))
+                          m["phase_shuffle"], sample_len, m.get("d_pool", "flatten"),
+                          bool(m.get("aux_head", False)))
     return g, c
 
 

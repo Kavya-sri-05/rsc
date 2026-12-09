@@ -62,3 +62,19 @@ groups:
         overrides: [model.g_cond=film, model.g_upsample_mode=linear]
         generators: [raw, ema]
         factor: + FiLM + linear upsampling (combination of the two above)
+
+  # Single-factor test of an auxiliary classification loss (AC-GAN term), approved experiment.
+  # Base = original architecture + critic lr 5e-5 + EMA warm-up (= the two lr_d 5e-5 controls:
+  # abl_lr_d_5e-5, s2_lrd5_rep). Only factor added: model.aux_head=true, train.aux_weight=1.0.
+  # Resumable checkpoints every 100 generator steps (all kept). Stop at 500 for the decision gate.
+  aux500:
+    common: [seed=42, data.protocol=strict, train.batch_size=8, train.max_steps=500,
+             train.log_every=10, train.sample_every=100, train.ckpt_every=100,
+             train.keep_every=100, train.save_audio=false, train.lr_d=5.0e-5,
+             train.ema_warmup=true]
+    experiments:
+      - name: aux_lrd5_w1
+        overrides: [model.aux_head=true, train.aux_weight=1.0]
+        generators: [raw, ema]
+        eval_suffix: final
+        factor: + auxiliary classification loss (weight 1.0, head on time-pooled critic features)

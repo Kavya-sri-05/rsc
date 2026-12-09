@@ -39,6 +39,7 @@ model:
   g_cond: input               # input (embedding concatenated to z) | film (+ FiLM at every stage)
   post_filter: 0              # 0 = off | odd FIR length of a learned post-filter (e.g. 513)
   d_pool: flatten             # flatten | mean (time-averaged critic features)
+  aux_head: false             # true: auxiliary class head on time-pooled critic features (AC-GAN)
 
 train:
   batch_size: 2               # start small; raise only after python -m src.gan.memprobe
@@ -49,6 +50,7 @@ train:
   betas: [0.5, 0.9]
   ema_decay: 0.999
   ema_warmup: false           # true: decay_t = min(ema_decay, (1+t)/(10+t))
+  aux_weight: 1.0             # weight of the auxiliary CE terms; used only if model.aux_head
   balanced_sampling: true     # each class drawn equally often for the GAN
   max_steps: 100000           # generator steps (each = n_critic critic steps + 1 G step)
   log_every: 50
@@ -65,3 +67,4 @@ train:
 
 runtime:
   cache_dir: runs/.cache      # MPLCONFIGDIR / CUDA_CACHE_PATH / TORCH_HOME (kept off C:)
+  prevent_sleep: true         # request no system sleep while training (process-scoped only)
