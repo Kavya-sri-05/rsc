@@ -1,0 +1,283 @@
+"""Configurable, resumable conditional WaveGAN (WGAN-GP) training on ICBHI *training* cycles.
+
+    python -m src.gan.train --config configs/gan_icbhi.yaml --run-name icbhi_strict_v1
+    python -m src.gan.train --run-name icbhi_strict_v1 --resume auto          # continue
+    python -m src.gan.train --run-name smoke --set train.max_steps=20 train.batch_size=2
+
+One "step" = n_critic critic updates + 1 generator update.
+Outputs (all git-ignored):  checkpoints/<run>/last.pt, step_XXXXXXX.pt
+                            runs/<run>/config.yaml, train_log.csv, samples/step_XXXXXXX.png|.wav
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import csv
+import os
+import random
+import time
+from pathlib import Path
+
+import numpy as np
+import yaml
+
+from .utils import config_hash, load_gan_config, project_path, seed_everything
+
+
+def configure_cache_dirs(cfg: dict) -> None:
+    """Keep matplotlib / CUDA kernel caches inside the project (E:) instead of C:."""
+    cache = project_path(cfg.get("runtime", {}).get("cache_dir", "runs/.cache"))
+    for var, sub in (("MPLCONFIGDIR", "matplotlib"), ("CUDA_CACHE_PATH", "cuda"),
+                     ("TORCH_HOME", "torch")):
+        if var not in os.environ:
+            (cache / sub).mkdir(parents=True, exist_ok=True)
+            os.environ[var] = str(cache / sub)
+
+
+# torch is imported lazily (after cache env vars are set) inside the functions below.
+def _ema_update(ema, model, decay: float) -> None:
+    import torch
+    with torch.no_grad():
+        for pe, pm in zip(ema.parameters(), model.parameters()):
+            pe.lerp_(pm, 1.0 - decay)
+        for be, bm in zip(ema.buffers(), model.buffers()):
+            be.copy_(bm)
+
+
+def _rng_state() -> dict:
+    import torch
+    return {"python": random.getstate(), "numpy": np.random.get_state(),
+            "torch": torch.get_rng_state(),
+            "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None}
+
+
+def _set_rng_state(s: dict) -> None:
+    import torch
+    random.setstate(s["python"])
+    np.random.set_state(s["numpy"])
+    torch.set_rng_state(s["torch"])
+    if s.get("cuda") is not None and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(s["cuda"])
+
+
+def save_checkpoint(path: Path, state: dict) -> None:
+    import torch
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    torch.save(state, tmp)
+    os.replace(tmp, path)                       # atomic: never leaves a half-written last.pt
+
+
+def _data_fingerprint(summary: dict) -> dict:
+    return {k: summary[k] for k in ("protocol", "processed_root", "source_manifest_sha256",
+                                    "split_seed", "val_fraction_target")} | \
+           {"n_gan_train": summary["n_rows"]["gan_train"]}
+
+
+def _save_samples(g_ema, fixed_z, fixed_y, classes, sr, out_dir: Path, step: int,
+                  save_audio: bool) -> None:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import librosa
+    import torch
+
+    g_ema.eval()
+    with torch.no_grad():
+        x = g_ema(fixed_z, fixed_y).squeeze(1).float().cpu().numpy()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    n = len(x)
+    fig, axes = plt.subplots(n, 1, figsize=(8, 1.6 * n), squeeze=False)
+    for i in range(n):
+        m = librosa.power_to_db(librosa.feature.melspectrogram(y=x[i], sr=sr, n_fft=1024,
+                                                               hop_length=256, n_mels=64))
+        axes[i, 0].imshow(m, origin="lower", aspect="auto", cmap="magma")
+        axes[i, 0].set_ylabel(classes[int(fixed_y[i])], fontsize=7)
+        axes[i, 0].set_xticks([]); axes[i, 0].set_yticks([])
+    fig.suptitle(f"G_ema samples, step {step}", fontsize=9)
+    fig.tight_layout()
+    fig.savefig(out_dir / f"step_{step:07d}.png", dpi=80)
+    plt.close(fig)
+    if save_audio:
+        import soundfile as sf
+        for i in range(n):
+            sf.write(out_dir / f"step_{step:07d}_{i:02d}_{classes[int(fixed_y[i])]}.wav", x[i], sr)
+
+
+def train(cfg: dict, run_name: str, resume: str | None = None) -> dict:
+    configure_cache_dirs(cfg)
+    import torch
+
+    from .dataset import assert_training_only, make_loader
+    from .losses import critic_loss, generator_loss
+    from .models import build_models, count_params
+    from .splits import load_split, official_partition_patients
+    from ..config import load_config as load_preprocess_config
+
+    d, t = cfg["data"], cfg["train"]
+    classes, sample_len, sr = list(d["classes"]), int(d["sample_len"]), int(d["sr"])
+    device = torch.device("cuda" if torch.cuda.is_available() and t.get("device", "auto") != "cpu"
+                          else "cpu")
+    torch.backends.cudnn.benchmark = bool(t.get("cudnn_benchmark", True))
+
+    run_dir = project_path(t["out_dir"]) / run_name
+    ckpt_dir = project_path(t["ckpt_dir"]) / run_name
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    # ---------------------------------------------------------------- data (training only)
+    gan_train, val, summary = load_split(cfg)
+    test_patients = None
+    if summary["protocol"] == "strict":
+        pcfg = load_preprocess_config(project_path(d["preprocess_config"]))
+        test_patients = official_partition_patients(
+            project_path(pcfg["paths"]["icbhi_dir"]), pcfg["icbhi"]["split_file_name"])["test"]
+    assert_training_only(gan_train, set(val["patient_id"].astype(str)), test_patients)
+    fingerprint = _data_fingerprint(summary)
+
+    seed_everything(int(cfg["seed"]))
+    loader, sampler = make_loader(gan_train, project_path(d["processed_root"]), classes,
+                                  sample_len, int(t["batch_size"]), bool(t["balanced_sampling"]),
+                                  int(cfg["seed"]), int(t.get("num_workers", 0)))
+    it = iter(loader)                         # before any RNG restore (see make_loader)
+
+    # ---------------------------------------------------------------- models / optimisers
+    g, c = build_models(cfg)
+    g, c = g.to(device), c.to(device)
+    g_ema = copy.deepcopy(g).eval().requires_grad_(False)
+    betas = tuple(t["betas"])
+    opt_g = torch.optim.Adam(g.parameters(), lr=float(t["lr_g"]), betas=betas)
+    opt_c = torch.optim.Adam(c.parameters(), lr=float(t["lr_d"]), betas=betas)
+
+    n_fixed = int(t.get("samples_per_class", 2))
+    gen = torch.Generator(device="cpu").manual_seed(int(cfg["seed"]) + 1)
+    fixed_y = torch.arange(len(classes)).repeat_interleave(n_fixed)
+    fixed_z = torch.randn(len(fixed_y), g.latent_dim, generator=gen)
+
+    step = 0
+    if resume:
+        ckpt_path = ckpt_dir / "last.pt" if resume == "auto" else Path(resume)
+        if ckpt_path.exists():
+            # map to CPU: RNG states must stay CPU ByteTensors; load_state_dict moves weights
+            # and optimiser state onto the parameters' device.
+            ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+            if ck["data_fingerprint"] != fingerprint:
+                raise RuntimeError("Checkpoint was trained on a different data split; refusing "
+                                   f"to resume.\nckpt: {ck['data_fingerprint']}\nnow : {fingerprint}")
+            if ck["model_config"] != cfg["model"]:
+                raise RuntimeError("Model config differs from the checkpoint; refusing to resume")
+            g.load_state_dict(ck["generator"]); c.load_state_dict(ck["critic"])
+            g_ema.load_state_dict(ck["generator_ema"])
+            opt_g.load_state_dict(ck["opt_g"]); opt_c.load_state_dict(ck["opt_c"])
+            sampler.load_state_dict(ck["sampler"]); _set_rng_state(ck["rng"])
+            fixed_z, fixed_y = ck["fixed_z"], ck["fixed_y"]
+            step = int(ck["step"])
+            print(f"Resumed from {ckpt_path} at step {step}")
+        elif resume != "auto":
+            raise FileNotFoundError(ckpt_path)
+        else:
+            print("No checkpoint found; starting from scratch")
+    fixed_z, fixed_y = fixed_z.to(device), fixed_y.to(device)
+
+    with open(run_dir / "config.yaml", "w", encoding="utf-8") as f:
+        yaml.safe_dump({**cfg, "_run_name": run_name, "_config_hash": config_hash(cfg),
+                        "_data_fingerprint": fingerprint}, f, sort_keys=False)
+
+    log_path = run_dir / "train_log.csv"
+    fields = ["step", "d_loss", "g_loss", "w_dist", "gp", "d_real", "d_fake",
+              "sec_per_step", "max_mem_alloc_mb", "max_mem_reserved_mb"]
+    if log_path.exists():                     # drop rows beyond the resumed step
+        with open(log_path, newline="") as f:
+            rows = [r for r in csv.DictReader(f) if int(r["step"]) <= step]
+    else:
+        rows = []
+    with open(log_path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=fields); w.writeheader(); w.writerows(rows)
+
+    print(f"device={device} | G params={count_params(g):,} | D params={count_params(c):,} | "
+          f"gan_train={len(gan_train)} cycles | protocol={summary['protocol']} | "
+          f"batch={t['batch_size']} n_critic={t['n_critic']}")
+
+    def state() -> dict:
+        return {"step": step, "generator": g.state_dict(), "critic": c.state_dict(),
+                "generator_ema": g_ema.state_dict(), "opt_g": opt_g.state_dict(),
+                "opt_c": opt_c.state_dict(), "sampler": sampler.state_dict(),
+                "rng": _rng_state(), "fixed_z": fixed_z.cpu(), "fixed_y": fixed_y.cpu(),
+                "model_config": cfg["model"], "config": cfg, "config_hash": config_hash(cfg),
+                "data_fingerprint": fingerprint, "classes": classes, "sr": sr,
+                "sample_len": sample_len, "torch_version": torch.__version__}
+
+    max_steps, n_critic = int(t["max_steps"]), int(t["n_critic"])
+    gp_lambda, ema_decay = float(t["gp_lambda"]), float(t["ema_decay"])
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats()
+    t0, last_log = time.time(), step
+    stats: dict = {}
+    try:
+        while step < max_steps:
+            g.train(); c.train()
+            for _ in range(n_critic):
+                real, y = next(it)
+                real, y = real.to(device, non_blocking=True), y.to(device, non_blocking=True)
+                with torch.no_grad():
+                    fake = g(g.sample_latent(real.size(0), device), y)
+                loss_c, stats = critic_loss(c, real, fake, y, gp_lambda)
+                opt_c.zero_grad(set_to_none=True)
+                loss_c.backward()
+                opt_c.step()
+
+            c.requires_grad_(False)
+            fake = g(g.sample_latent(y.size(0), device), y)
+            loss_g = generator_loss(c, fake, y)
+            opt_g.zero_grad(set_to_none=True)
+            loss_g.backward()
+            opt_g.step()
+            c.requires_grad_(True)
+            _ema_update(g_ema, g, ema_decay)
+            step += 1
+
+            if not all(np.isfinite(v) for v in stats.values()) or not torch.isfinite(loss_g):
+                raise FloatingPointError(f"Non-finite loss at step {step}: {stats}")
+
+            if step % int(t["log_every"]) == 0 or step == max_steps:
+                dt = (time.time() - t0) / max(step - last_log, 1)
+                t0, last_log = time.time(), step
+                mem = (torch.cuda.max_memory_allocated() / 2**20,
+                       torch.cuda.max_memory_reserved() / 2**20) if device.type == "cuda" else (0, 0)
+                row = {"step": step, **{k: round(v, 5) for k, v in stats.items()},
+                       "g_loss": round(loss_g.item(), 5), "sec_per_step": round(dt, 4),
+                       "max_mem_alloc_mb": round(mem[0], 1), "max_mem_reserved_mb": round(mem[1], 1)}
+                with open(log_path, "a", newline="") as f:
+                    csv.DictWriter(f, fieldnames=fields).writerow(row)
+                print(" | ".join(f"{k}={v}" for k, v in row.items()))
+            if step % int(t["sample_every"]) == 0 or step == max_steps:
+                _save_samples(g_ema, fixed_z, fixed_y, classes, sr, run_dir / "samples", step,
+                              bool(t.get("save_audio", True)))
+            if step % int(t["ckpt_every"]) == 0 or step == max_steps:
+                save_checkpoint(ckpt_dir / "last.pt", state())
+                if step % int(t["keep_every"]) == 0:
+                    save_checkpoint(ckpt_dir / f"step_{step:07d}.pt", state())
+    except KeyboardInterrupt:
+        print(f"Interrupted at step {step}; saving checkpoint")
+        save_checkpoint(ckpt_dir / "last.pt", state())
+        raise
+    result = {"step": step, "run_dir": run_dir.as_posix(), "ckpt_dir": ckpt_dir.as_posix(),
+              "last_stats": stats}
+    if device.type == "cuda":
+        result["max_mem_alloc_mb"] = torch.cuda.max_memory_allocated() / 2**20
+        result["max_mem_reserved_mb"] = torch.cuda.max_memory_reserved() / 2**20
+    return result
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Train the conditional WaveGAN (WGAN-GP)")
+    ap.add_argument("--config", default=None)
+    ap.add_argument("--run-name", required=True)
+    ap.add_argument("--resume", default=None, help="'auto' (checkpoints/<run>/last.pt) or a path")
+    ap.add_argument("--set", nargs="*", default=[], help="overrides, e.g. train.batch_size=4")
+    args = ap.parse_args()
+    cfg = load_gan_config(args.config, args.set)
+    print(train(cfg, args.run_name, args.resume))
+
+
+if __name__ == "__main__":
+    main()

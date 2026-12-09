@@ -1,0 +1,6 @@
+# Module 1 Part 2 (conditional GAN) - in addition to requirements.txt.
+# Verified on Windows 11, Python 3.14.3, NVIDIA driver 581.83 (CUDA 13.0), RTX 2050 (sm_86).
+# torch must come from the official PyTorch CUDA index:
+#   python -m pip install -r requirements-gan.txt --index-url https://download.pytorch.org/whl/cu130 --extra-index-url https://pypi.org/simple
+torch==2.14.1+cu130
+matplotlib>=3.8
