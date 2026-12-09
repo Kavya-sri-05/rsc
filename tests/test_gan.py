@@ -122,6 +122,9 @@ def test_wgan_gp_losses_finite_and_backprop(tmp_path):
     assert all(np.isfinite(v) for v in stats.values())
     assert all(p.grad is not None for p in c.parameters())
     assert gradient_penalty(c, real, fake, y).item() >= 0
+    gp, gnorm = gradient_penalty(c, real, fake, y, return_norm=True)
+    assert gp.item() >= 0 and gnorm.item() > 0
+    assert "d_input_grad_norm" in stats
     gl = generator_loss(c, g(g.sample_latent(4), y), y)
     gl.backward()
     assert all(p.grad is not None for p in g.parameters())

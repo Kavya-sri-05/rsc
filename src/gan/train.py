@@ -184,6 +184,8 @@ def train(cfg: dict, run_name: str, resume: str | None = None) -> dict:
 
     log_path = run_dir / "train_log.csv"
     fields = ["step", "d_loss", "g_loss", "w_dist", "gp", "d_real", "d_fake",
+              "d_input_grad_norm", "d_param_grad_norm", "g_param_grad_norm",
+              "fake_rms", "fake_abs_max", "fake_sat_frac", "real_rms",
               "sec_per_step", "max_mem_alloc_mb", "max_mem_reserved_mb"]
     if log_path.exists():                     # drop rows beyond the resumed step
         with open(log_path, newline="") as f:
@@ -212,6 +214,12 @@ def train(cfg: dict, run_name: str, resume: str | None = None) -> dict:
         torch.cuda.reset_peak_memory_stats()
     t0, last_log = time.time(), step
     stats: dict = {}
+    acc: dict[str, list[float]] = {}          # metrics averaged over each logging window
+
+    def _grad_norm(module) -> float:
+        sq = [p.grad.detach().pow(2).sum() for p in module.parameters() if p.grad is not None]
+        return float(torch.stack(sq).sum().sqrt()) if sq else 0.0
+
     try:
         while step < max_steps:
             g.train(); c.train()
@@ -223,29 +231,42 @@ def train(cfg: dict, run_name: str, resume: str | None = None) -> dict:
                 loss_c, stats = critic_loss(c, real, fake, y, gp_lambda)
                 opt_c.zero_grad(set_to_none=True)
                 loss_c.backward()
+                stats["d_param_grad_norm"] = _grad_norm(c)
                 opt_c.step()
+                for k, v in stats.items():
+                    acc.setdefault(k, []).append(v)
 
             c.requires_grad_(False)
             fake = g(g.sample_latent(y.size(0), device), y)
             loss_g = generator_loss(c, fake, y)
             opt_g.zero_grad(set_to_none=True)
             loss_g.backward()
+            g_stats = {"g_loss": loss_g.item(), "g_param_grad_norm": _grad_norm(g)}
             opt_g.step()
             c.requires_grad_(True)
             _ema_update(g_ema, g, ema_decay)
             step += 1
+            with torch.no_grad():
+                f = fake.detach()
+                g_stats |= {"fake_rms": f.pow(2).mean().sqrt().item(),
+                            "fake_abs_max": f.abs().amax(dim=(1, 2)).mean().item(),
+                            "fake_sat_frac": (f.abs() > 0.99).float().mean().item(),
+                            "real_rms": real.pow(2).mean().sqrt().item()}
+            for k, v in g_stats.items():
+                acc.setdefault(k, []).append(v)
 
-            if not all(np.isfinite(v) for v in stats.values()) or not torch.isfinite(loss_g):
-                raise FloatingPointError(f"Non-finite loss at step {step}: {stats}")
+            if not all(np.isfinite(v) for v in (stats | g_stats).values()):
+                raise FloatingPointError(f"Non-finite value at step {step}: {stats | g_stats}")
 
             if step % int(t["log_every"]) == 0 or step == max_steps:
                 dt = (time.time() - t0) / max(step - last_log, 1)
                 t0, last_log = time.time(), step
                 mem = (torch.cuda.max_memory_allocated() / 2**20,
                        torch.cuda.max_memory_reserved() / 2**20) if device.type == "cuda" else (0, 0)
-                row = {"step": step, **{k: round(v, 5) for k, v in stats.items()},
-                       "g_loss": round(loss_g.item(), 5), "sec_per_step": round(dt, 4),
+                row = {"step": step, **{k: round(float(np.mean(v)), 5) for k, v in acc.items()},
+                       "sec_per_step": round(dt, 4),
                        "max_mem_alloc_mb": round(mem[0], 1), "max_mem_reserved_mb": round(mem[1], 1)}
+                acc = {}
                 with open(log_path, "a", newline="") as f:
                     csv.DictWriter(f, fieldnames=fields).writerow(row)
                 print(" | ".join(f"{k}={v}" for k, v in row.items()))
@@ -254,8 +275,8 @@ def train(cfg: dict, run_name: str, resume: str | None = None) -> dict:
                               bool(t.get("save_audio", True)))
             if step % int(t["ckpt_every"]) == 0 or step == max_steps:
                 save_checkpoint(ckpt_dir / "last.pt", state())
-                if step % int(t["keep_every"]) == 0:
-                    save_checkpoint(ckpt_dir / f"step_{step:07d}.pt", state())
+            if step % int(t["keep_every"]) == 0 or step == max_steps:   # independent of ckpt_every
+                save_checkpoint(ckpt_dir / f"step_{step:07d}.pt", state())
     except KeyboardInterrupt:
         print(f"Interrupted at step {step}; saving checkpoint")
         save_checkpoint(ckpt_dir / "last.pt", state())
