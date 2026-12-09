@@ -132,3 +132,54 @@ manifest columns plus provenance: `synthetic=True`, **`patient_id` null**, uniqu
 * Synthetic samples have null `patient_id`, so they can never join a patient-wise split group.
 * Datasets, processed arrays, splits, checkpoints, runs and generated audio are git-ignored
   (`data/**`, `checkpoints/`, `runs/`, `*.npy`, `*.wav`, `*.pt`).
+
+## 8. Controlled 500-step comparisons (strict protocol, seed 42, batch 8)
+
+All runs start from fresh weights and change one factor relative to the original pilot
+(`configs/gan_experiments.yaml`). All were re-evaluated with the same final evaluator
+(`eval_s0000500_<gen>_final/`, evaluation seed 123, 64 synthetic and up to 64 real clips per class;
+real reference = GAN-train and validation only). Full table: `runs/gan/consolidated_500_final.csv`.
+
+Diagnostic CNN (`src/gan/diag_cnn.py`, evaluation only, not the project classifier): trained on
+real GAN-train, fixed 30-epoch recipe, real validation balanced accuracy 0.461 / macro-F1 0.457
+(per-class recall N 0.56, C 0.46, W 0.55, B 0.27; train 0.846). On the 64-per-class evaluation
+subsample it scores 0.443. Synthetic scores must be read against this ceiling.
+
+| Run (raw G) | CNN bal. acc. | label-swap match | div. (CNN) | Frechet (CNN emb.) | env. periodicity | tonal excess dB | final GP / input-grad norm |
+|---|---|---|---|---|---|---|---|
+| baseline (pilot) | 0.25 | 0.25 | 0.30 | 188 | 0.20 | 14.9 | 28 / 2.5 |
+| baseline replicate (+EMA warm-up) | 0.25 | 0.25 | 0.29 | 1073 | 0.14 | 17.7 | 38 / 2.9 |
+| critic lr 5e-5 | 0.36 | 0.30 | 0.18 | 35 | 0.44 | 6.2 | 195 / 5.1 |
+| critic lr 5e-5 replicate | 0.25 | 0.25 | 0.16 | 44 | 0.40 | 5.0 | 192 / 5.0 |
+| critic mean-pool | 0.25 | 0.25 | 0.25 | 71 | 0.20 | 14.3 | 153 / 4.4 |
+| FiLM | 0.25 | 0.25 | 0.31 | 168 | 0.15 | 14.7 | 103 / 4.1 |
+| linear upsampling | 0.25 | 0.24 | 0.16 | 30 | 0.12 | 2.2 | 65 / 3.5 |
+| post-filter 513 | 0.25 | 0.25 | 0.25 | 271 | 0.13 | 11.7 | 26 / 2.5 |
+| critic lr 5e-5 + FiLM | 0.25 | 0.25 | 0.24 | 115 | 0.17 | 14.4 | 38 / 2.9 |
+| **real reference** | 0.44 (val) | - | 1.00 | 2.5 (val vs train) | 0.62 | 5.8 | - |
+
+Findings (500 steps, single runs unless replicated):
+* **No configuration shows reproducible class conditioning.** In every run except one, all
+  synthetic clips are assigned to a single class and changing the label for a fixed latent never
+  changes the prediction. The one exception (critic lr 5e-5, 0.36) did not replicate (0.25).
+* **Run-to-run variability is large**: two runs with identical training differ in Frechet distance
+  by more than 5x (GPU non-determinism). Single-run differences in Frechet distance are not reliable.
+* Reproduced in two runs: critic lr 5e-5 raises envelope periodicity (0.40-0.44 vs 0.14-0.20) and
+  lowers Frechet distance, but leaves the critic less Lipschitz-controlled (input-grad norm ~5),
+  lowers output level and diversity, and puts most energy below ~50 Hz (median spectral
+  centroid 27-29 Hz vs 214 Hz real).
+* Linear upsampling removed the stationary tonal lines (2.2 dB vs 14.9 dB baseline; real 5.8 dB) in
+  its single run; FiLM and the post-filter did not.
+* EMA warm-up works mechanically (EMA no longer dominated by initial weights) but EMA outputs of
+  strongly oscillating generators can still be near-silent; evaluate raw and EMA generators.
+* A FiLM run's 49-minute wall time was caused by two Windows Modern Standby periods (Kernel-Power
+  506/507 events) during training, not by FiLM (median step time +13%).
+* Not completed (deferred): critic lr 5e-5 + linear upsampling, and + FiLM + linear upsampling.
+
+## 9. Host-memory note
+
+A CUDA PyTorch process on the development laptop commits about 2.2 GB of virtual memory before doing
+any work; the page file is on a nearly full system drive and cannot grow. Running training and
+evaluation in one long-lived process exhausted the commit limit once. `src/gan/run_experiments.py`
+therefore runs every training and evaluation in a separate process and checks free commit and disk
+space before each step.

@@ -266,3 +266,120 @@ def test_validate_synthetic_rejects_patient_id():
                "generator_checkpoint_sha256", "patient_id"]] = [True, "train", "s", "r", "h", 101]
     with pytest.raises(ValueError):
         validate_synthetic_manifest(df)
+
+
+# ----------------------------------------------------------------------------- improvement options
+def _tiny_g(**kw):
+    return ConditionalGenerator(4, 8, 4, (16, 8, 4), 5, 16, 4, L, **kw)
+
+
+@pytest.mark.parametrize("kw", [{"upsample_mode": "linear"}, {"cond": "film"},
+                                {"post_filter": 33}, {"upsample_mode": "linear", "cond": "film"}])
+def test_generator_variants_shape_and_range(kw):
+    g = _tiny_g(**kw)
+    x = g(torch.randn(3, 8), torch.tensor([0, 2, 3]))
+    assert x.shape == (3, 1, L) and x.abs().max() <= 1.0
+    x.mean().backward()
+    assert all(p.grad is not None for p in g.parameters())
+
+
+def test_film_and_post_filter_start_identical_to_original():
+    torch.manual_seed(0)
+    base = _tiny_g()
+    z, y = torch.randn(2, 8), torch.tensor([1, 3])
+    for kw in ({"cond": "film"}, {"post_filter": 33}):
+        var = _tiny_g(**kw)
+        missing, unexpected = var.load_state_dict(base.state_dict(), strict=False)
+        assert not unexpected and all(k.startswith(("film", "post")) for k in missing)
+        assert torch.allclose(var(z, y), base(z, y), atol=1e-6), kw
+
+
+def test_film_makes_class_change_output_after_update():
+    g = _tiny_g(cond="film")
+    with torch.no_grad():
+        for lin in g.film:
+            lin.bias.normal_()
+            lin.weight.normal_()
+    z = torch.randn(1, 8).repeat(2, 1)
+    out = g(z, torch.tensor([0, 1]))
+    assert not torch.allclose(out[0], out[1])
+
+
+def test_critic_mean_pool_shape_and_feature_dim():
+    c = ConditionalCritic(4, (4, 8, 16), 5, 4, 1, L, pool="mean")
+    assert c.feat_dim == 16
+    assert c(torch.randn(3, 1, L), torch.tensor([0, 1, 2])).shape == (3,)
+
+
+def test_invalid_options_rejected():
+    with pytest.raises(ValueError):
+        _tiny_g(upsample_mode="cubic")
+    with pytest.raises(ValueError):
+        _tiny_g(post_filter=32)
+    with pytest.raises(ValueError):
+        ConditionalCritic(4, (4, 8, 16), 5, 4, 1, L, pool="max")
+
+
+def test_default_config_keeps_original_parameter_names(tmp_path):
+    cfg = tiny_cfg(tmp_path)
+    g, c = build_models(cfg)
+    assert not any(k.startswith(("film", "post")) for k in g.state_dict())
+    assert c.pool == "flatten"
+
+
+def test_ema_warmup_schedule():
+    from src.gan.train import ema_decay_at
+    assert ema_decay_at(0, 0.999, False) == 0.999
+    assert ema_decay_at(0, 0.999, True) == pytest.approx(0.1)
+    assert ema_decay_at(90, 0.999, True) == pytest.approx(0.91)
+    assert ema_decay_at(100000, 0.999, True) == 0.999
+
+
+# ----------------------------------------------------------------------------- evaluation helpers
+def test_temporal_descriptors_detect_periodicity():
+    from src.gan.evaluate import temporal_descriptors
+    sr, n = 16000, 128000
+    t = np.arange(n) / sr
+    rng = np.random.default_rng(0)
+    periodic = (rng.standard_normal(n) * (0.55 + 0.45 * np.sin(2 * np.pi * t / 2.0))).astype(np.float32)
+    flat = rng.standard_normal(n).astype(np.float32)
+    p, f = temporal_descriptors(periodic, sr), temporal_descriptors(flat, sr)
+    assert p["env_periodicity"] > 0.5 > f["env_periodicity"]
+    assert p["env_modulation"] > f["env_modulation"]
+
+
+def test_frechet_distance_basic():
+    from src.gan.evaluate import frechet_distance
+    rng = np.random.default_rng(0)
+    a, b = rng.standard_normal((400, 8)), rng.standard_normal((400, 8))
+    assert frechet_distance(a, b) < 0.5
+    assert frechet_distance(a, b + 3.0) > 60
+
+
+def test_classification_metrics_values():
+    from src.gan.diag_cnn import classification_metrics
+    m = classification_metrics(np.array([0, 0, 1, 1, 2, 3]), np.array([0, 1, 1, 1, 2, 0]), CLASSES)
+    assert m["per_class_recall"] == {"Normal": 0.5, "Crackle": 1.0, "Wheeze": 1.0, "Both": 0.0}
+    assert m["balanced_accuracy"] == pytest.approx(0.625)
+
+
+def test_diag_cnn_forward_and_embedding_shapes():
+    from src.gan.diag_cnn import DiagnosticClassifier, build_cnn, build_logmel
+    model = build_cnn(4)
+    lm = build_logmel(16000)
+    mel = lm(torch.randn(2, 16000))
+    model.mel_mean = mel.mean(dim=(0, 3), keepdim=True)
+    model.mel_std = mel.std(dim=(0, 3), keepdim=True) + 1e-5
+    clf = DiagnosticClassifier(model, lm, CLASSES, torch.device("cpu"))
+    p = clf.predict_proba(np.random.default_rng(0).standard_normal((3, 16000)))
+    assert p.shape == (3, 4) and np.allclose(p.sum(1), 1, atol=1e-5)
+    assert clf.embed(np.zeros((2, 16000))).shape == (2, 64)
+
+
+def test_tonal_excess_detects_stationary_lines():
+    from src.gan.evaluate import tonal_excess_db
+    rng = np.random.default_rng(0)
+    t = np.arange(128000) / 16000
+    noise = rng.standard_normal(128000)
+    banded = noise + 3 * sum(np.sin(2 * np.pi * f * t) for f in (500, 1500, 3000))
+    assert tonal_excess_db(banded) > tonal_excess_db(noise) + 10

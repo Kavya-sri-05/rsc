@@ -1,0 +1,64 @@
+# ---------------------------------------------------------------
+# Controlled short GAN comparisons (strict protocol, seed 42, batch 8, fresh weights).
+# Each experiment changes exactly ONE factor relative to the original pilot configuration.
+#   python -m src.gan.run_experiments --group ablation500
+# ---------------------------------------------------------------
+groups:
+  ablation500:
+    common: [seed=42, data.protocol=strict, train.batch_size=8, train.max_steps=500,
+             train.log_every=10, train.sample_every=250, train.ckpt_every=250,
+             train.keep_every=500, train.save_audio=false]
+    experiments:
+      - name: pilot_strict_b8_s42        # original configuration (trained earlier; evaluated only)
+        reuse: true
+        generators: [raw, ema]
+        factor: none (baseline)
+      - name: abl_ema_warmup
+        overrides: [train.ema_warmup=true]
+        generators: [raw, ema]
+        factor: EMA warm-up (affects only the EMA copy; raw G should match the baseline)
+      - name: abl_lr_d_5e-5
+        overrides: [train.lr_d=5.0e-5]
+        generators: [raw]
+        factor: critic learning rate 1e-4 -> 5e-5
+      - name: abl_d_pool_mean
+        overrides: [model.d_pool=mean]
+        generators: [raw]
+        factor: critic features flatten -> time-mean pooling
+      - name: abl_g_cond_film
+        overrides: [model.g_cond=film]
+        generators: [raw]
+        factor: class embedding at input only -> + FiLM at every generator stage
+      - name: abl_upsample_linear
+        overrides: [model.g_upsample_mode=linear]
+        generators: [raw]
+        factor: nearest -> linear upsampling
+      - name: abl_post_filter_513
+        overrides: [model.post_filter=513]
+        generators: [raw]
+        factor: learned 513-tap post-filter
+
+  # Stage 2: build on the only factor that changed conditioning beyond run-to-run noise in
+  # ablation500 (critic lr 5e-5). EMA warm-up is on in all runs (it does not alter training).
+  # One replicate measures run-to-run variability of the base; each other run adds ONE factor.
+  stage2_500:
+    common: [seed=42, data.protocol=strict, train.batch_size=8, train.max_steps=500,
+             train.log_every=10, train.sample_every=250, train.ckpt_every=250,
+             train.keep_every=500, train.save_audio=false, train.lr_d=5.0e-5,
+             train.ema_warmup=true]
+    experiments:
+      - name: s2_lrd5_rep
+        generators: [raw, ema]
+        factor: replicate of critic lr 5e-5 (+EMA warm-up)
+      - name: s2_lrd5_film
+        overrides: [model.g_cond=film]
+        generators: [raw, ema]
+        factor: + FiLM conditioning at every generator stage
+      - name: s2_lrd5_linear
+        overrides: [model.g_upsample_mode=linear]
+        generators: [raw, ema]
+        factor: + linear upsampling
+      - name: s2_lrd5_film_linear
+        overrides: [model.g_cond=film, model.g_upsample_mode=linear]
+        generators: [raw, ema]
+        factor: + FiLM + linear upsampling (combination of the two above)

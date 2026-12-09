@@ -44,6 +44,11 @@ def _ema_update(ema, model, decay: float) -> None:
             be.copy_(bm)
 
 
+def ema_decay_at(step: int, decay: float, warmup: bool) -> float:
+    """EMA decay for the update that follows generator step ``step`` (0-based)."""
+    return min(decay, (1.0 + step) / (10.0 + step)) if warmup else decay
+
+
 def _rng_state() -> dict:
     import torch
     return {"python": random.getstate(), "numpy": np.random.get_state(),
@@ -210,6 +215,7 @@ def train(cfg: dict, run_name: str, resume: str | None = None) -> dict:
 
     max_steps, n_critic = int(t["max_steps"]), int(t["n_critic"])
     gp_lambda, ema_decay = float(t["gp_lambda"]), float(t["ema_decay"])
+    ema_warmup = bool(t.get("ema_warmup", False))
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats()
     t0, last_log = time.time(), step
@@ -244,7 +250,9 @@ def train(cfg: dict, run_name: str, resume: str | None = None) -> dict:
             g_stats = {"g_loss": loss_g.item(), "g_param_grad_norm": _grad_norm(g)}
             opt_g.step()
             c.requires_grad_(True)
-            _ema_update(g_ema, g, ema_decay)
+            # EMA warm-up: decay_t = min(decay, (1+t)/(10+t)) so early averages are not
+            # dominated by the random initial weights (0.999**500 = 0.61 without warm-up).
+            _ema_update(g_ema, g, ema_decay_at(step, ema_decay, ema_warmup))
             step += 1
             with torch.no_grad():
                 f = fake.detach()

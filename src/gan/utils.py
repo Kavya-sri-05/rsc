@@ -85,3 +85,24 @@ def _json_default(o):
     if isinstance(o, Path):
         return o.as_posix()
     raise TypeError(f"Not JSON serialisable: {type(o)}")
+
+
+def available_commit_gb() -> float | None:
+    """Free system commit (RAM + page file) in GB on Windows; None elsewhere.
+
+    On this machine a CUDA PyTorch process commits ~2.2 GB before doing any work, and the
+    page file cannot grow (system drive nearly full), so low commit causes allocation failures.
+    """
+    if os.name != "nt":
+        return None
+    import ctypes
+
+    class MEMSTAT(ctypes.Structure):
+        _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+    st = MEMSTAT(); st.dwLength = ctypes.sizeof(MEMSTAT)
+    ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st))
+    return st.ullAvailPageFile / 2**30

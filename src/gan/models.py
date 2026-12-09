@@ -42,32 +42,73 @@ class PhaseShuffle(nn.Module):
 
 
 class ConditionalGenerator(nn.Module):
+    """Options (defaults reproduce the original pilot generator exactly):
+
+    upsample_mode : "nearest" (original) | "linear" - interpolation before each conv stage.
+    cond          : "input" (original, class embedding concatenated to z only) |
+                    "film" - additionally a per-stage FiLM modulation h*(1+gamma(y))+beta(y)
+                    after every upsampling conv. FiLM layers are zero-initialised, so training
+                    starts from the same function as "input".
+    post_filter   : 0 (original) | odd kernel length of a learned 1-channel FIR filter applied
+                    before tanh (WaveGAN "post-processing filter"), initialised to identity.
+    """
+
     def __init__(self, n_classes: int, latent_dim: int = 100, embed_dim: int = 16,
                  channels: tuple[int, ...] = (256, 128, 64, 32, 16), kernel_size: int = 25,
-                 init_len: int = 125, upsample: int = 4, sample_len: int = 128000):
+                 init_len: int = 125, upsample: int = 4, sample_len: int = 128000,
+                 upsample_mode: str = "nearest", cond: str = "input", post_filter: int = 0):
         super().__init__()
         if init_len * upsample ** len(channels) != sample_len:
             raise ValueError(f"init_len * upsample**{len(channels)} = "
                              f"{init_len * upsample ** len(channels)} != sample_len {sample_len}")
         if kernel_size % 2 == 0:
             raise ValueError("kernel_size must be odd to preserve length")
+        if upsample_mode not in ("nearest", "linear"):
+            raise ValueError(f"upsample_mode must be nearest|linear, got {upsample_mode}")
+        if cond not in ("input", "film"):
+            raise ValueError(f"cond must be input|film, got {cond}")
+        if post_filter and post_filter % 2 == 0:
+            raise ValueError("post_filter length must be odd (or 0 to disable)")
         self.latent_dim, self.n_classes = latent_dim, n_classes
         self.init_len, self.c0 = init_len, channels[0]
+        self.cond = cond
         self.embed = nn.Embedding(n_classes, embed_dim)
         self.fc = nn.Linear(latent_dim + embed_dim, channels[0] * init_len)
         blocks = []
         outs = list(channels[1:]) + [channels[-1]]
+        up_kw = {"mode": "nearest"} if upsample_mode == "nearest" else                 {"mode": "linear", "align_corners": False}
         for c_in, c_out in zip(channels, outs):
-            blocks += [nn.Upsample(scale_factor=upsample, mode="nearest"),
+            blocks += [nn.Upsample(scale_factor=upsample, **up_kw),
                        nn.Conv1d(c_in, c_out, kernel_size, padding=kernel_size // 2),
                        nn.LeakyReLU(0.2)]
-        self.body = nn.Sequential(*blocks)
+        self.body = nn.Sequential(*blocks)          # same parameter names as the original
+        self.n_stages = len(channels)
+        if cond == "film":
+            self.film = nn.ModuleList(nn.Linear(embed_dim, 2 * c) for c in outs)
+            for lin in self.film:
+                nn.init.zeros_(lin.weight); nn.init.zeros_(lin.bias)
         self.out = nn.Conv1d(channels[-1], 1, kernel_size, padding=kernel_size // 2)
+        if post_filter:
+            self.post = nn.Conv1d(1, 1, post_filter, padding=post_filter // 2, bias=False)
+            with torch.no_grad():
+                self.post.weight.zero_(); self.post.weight[0, 0, post_filter // 2] = 1.0
 
     def forward(self, z: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-        h = self.fc(torch.cat([z, self.embed(y)], dim=1))
+        e = self.embed(y)
+        h = self.fc(torch.cat([z, e], dim=1))
         h = F.leaky_relu(h.view(-1, self.c0, self.init_len), 0.2)
-        return torch.tanh(self.out(self.body(h)))                          # (B, 1, L)
+        if self.cond == "input":
+            h = self.body(h)
+        else:
+            for i in range(self.n_stages):
+                up, conv, act = self.body[3 * i], self.body[3 * i + 1], self.body[3 * i + 2]
+                h = conv(up(h))
+                gamma, beta = self.film[i](e).unsqueeze(-1).chunk(2, dim=1)
+                h = act(h * (1 + gamma) + beta)
+        h = self.out(h)
+        if hasattr(self, "post"):
+            h = self.post(h)
+        return torch.tanh(h)                                                 # (B, 1, L)
 
     def sample_latent(self, n: int, device=None, generator: torch.Generator | None = None):
         return torch.randn(n, self.latent_dim, device=device, generator=generator)
@@ -76,8 +117,13 @@ class ConditionalGenerator(nn.Module):
 class ConditionalCritic(nn.Module):
     def __init__(self, n_classes: int, channels: tuple[int, ...] = (16, 32, 64, 128, 256),
                  kernel_size: int = 25, stride: int = 4, phase_shuffle: int = 2,
-                 sample_len: int = 128000):
+                 sample_len: int = 128000, pool: str = "flatten"):
+        """pool: "flatten" (original; phi = all C x T features, dim 32000 by default) |
+        "mean" (phi = time-averaged features, dim C) - far fewer projection parameters."""
         super().__init__()
+        if pool not in ("flatten", "mean"):
+            raise ValueError(f"pool must be flatten|mean, got {pool}")
+        self.pool = pool
         layers, c_in, length = [], 1, sample_len
         pad = (kernel_size - stride + 1) // 2         # k=25,s=4 -> 11: length / stride exactly
         for i, c_out in enumerate(channels):
@@ -88,13 +134,14 @@ class ConditionalCritic(nn.Module):
             c_in = c_out
             length = math.floor((length + 2 * pad - kernel_size) / stride) + 1
         self.body = nn.Sequential(*layers)
-        self.feat_dim = c_in * length
+        self.feat_dim = c_in * length if pool == "flatten" else c_in
         self.fc = nn.Linear(self.feat_dim, 1)
         self.proj = nn.Embedding(n_classes, self.feat_dim)
         nn.init.normal_(self.proj.weight, std=1.0 / math.sqrt(self.feat_dim))
 
     def forward(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-        phi = self.body(x).flatten(1)
+        h = self.body(x)
+        phi = h.flatten(1) if self.pool == "flatten" else h.mean(-1)
         return self.fc(phi).squeeze(1) + (self.proj(y) * phi).sum(1)       # (B,)
 
 
@@ -102,9 +149,11 @@ def build_models(cfg: dict) -> tuple[ConditionalGenerator, ConditionalCritic]:
     m, d = cfg["model"], cfg["data"]
     n_classes, sample_len = len(d["classes"]), int(d["sample_len"])
     g = ConditionalGenerator(n_classes, m["latent_dim"], m["embed_dim"], tuple(m["g_channels"]),
-                             m["kernel_size"], m["init_len"], m["upsample"], sample_len)
+                             m["kernel_size"], m["init_len"], m["upsample"], sample_len,
+                             m.get("g_upsample_mode", "nearest"), m.get("g_cond", "input"),
+                             int(m.get("post_filter", 0)))
     c = ConditionalCritic(n_classes, tuple(m["d_channels"]), m["kernel_size"], m["upsample"],
-                          m["phase_shuffle"], sample_len)
+                          m["phase_shuffle"], sample_len, m.get("d_pool", "flatten"))
     return g, c
 
 
