@@ -97,20 +97,49 @@ def reconstruct(logspec: torch.Tensor, cfg: SpecConfig, n_iter: int = 100,
 
 
 # ----------------------------------------------------------------------------- GAN tensor
-GAN_BINS, GAN_FRAMES = 256, 1000     # n_fft 512 / hop 128: bins 0-255 = 0-7969 Hz, frames 0-999
+# Conversion between the STFT grid and the GAN tensor (n_fft 512, hop 128, 128000 samples):
+#   STFT log-spectrogram  (B, 257, 1001): bins 0..256 = 0..8000 Hz (31.25 Hz apart),
+#                                         frames 0..1000 = 0..8 s (8 ms apart, centred)
+#   GAN tensor            (B, 1, 256, 1000): bins 0..255 (0..7969 Hz), frames 0..999
+#   restoration           Nyquist bin (8000 Hz) set to the log floor (-1, i.e. |X| = 1e-5);
+#                         frame 1000 (the final centred frame, half reflect-padding) = copy of 999.
+# Both dropped slices carry negligible information (checked in tensor_check: log-mel MAE 0.53 dB
+# vs 0.57 dB for the full spectrogram). The general rule is (n_fft/2, length/hop).
+GAN_BINS, GAN_FRAMES = 256, 1000
 
 
-def to_gan_tensor(logspec: torch.Tensor) -> torch.Tensor:
-    """(B, 257, 1001) normalised log-spectrogram -> (B, 1, 256, 1000) GAN tensor.
+def gan_shape(cfg: SpecConfig) -> tuple[int, int]:
+    return cfg.n_fft // 2, cfg.length // cfg.hop
+
+
+def to_gan_tensor(logspec: torch.Tensor, cfg: SpecConfig | None = None) -> torch.Tensor:
+    """(B, F+1, T+1) normalised log-spectrogram -> (B, 1, F, T) GAN tensor.
     Drops only the Nyquist bin and the last frame. A 0-4 kHz crop was rejected: although real
     cycles carry ~0.001% (median) of their energy above 4 kHz, zeroing that band changed
     log-mel features by ~11 dB (a trivial real/synthetic cue for downstream Mel/MFCC/CQT)."""
-    return logspec[:, :GAN_BINS, :GAN_FRAMES].unsqueeze(1)
+    f, t = gan_shape(cfg) if cfg is not None else (GAN_BINS, GAN_FRAMES)
+    if logspec.shape[-2:] != (f + 1, t + 1):
+        raise ValueError(f"expected (..., {f + 1}, {t + 1}) spectrogram, got {tuple(logspec.shape)}")
+    return logspec[:, :f, :t].unsqueeze(1)
 
 
 def from_gan_tensor(t: torch.Tensor, cfg: SpecConfig) -> torch.Tensor:
-    """Inverse of to_gan_tensor: Nyquist bin set to the floor (-1); last frame repeated."""
+    """Inverse of to_gan_tensor: (B, 1, F, T) -> (B, F+1, T+1); Nyquist bin = floor (-1),
+    last frame = copy of the previous one."""
+    f, n = gan_shape(cfg)
+    if t.shape[1:] != (1, f, n):
+        raise ValueError(f"expected (B, 1, {f}, {n}) GAN tensor, got {tuple(t.shape)}")
     s = t.squeeze(1)
     s = torch.cat([s, s[:, :, -1:]], dim=2)
-    pad = -torch.ones(s.shape[0], cfg.n_bins - GAN_BINS, s.shape[2], device=s.device, dtype=s.dtype)
+    pad = -torch.ones(s.shape[0], 1, s.shape[2], device=s.device, dtype=s.dtype)
     return torch.cat([s, pad], dim=1)
+
+
+def waveform_to_gan(x: torch.Tensor, cfg: SpecConfig) -> torch.Tensor:
+    """(B, L) peak-normalised waveform -> (B, 1, F, T) GAN tensor in [-1, 1]."""
+    return to_gan_tensor(to_logspec(stft(x, cfg).abs(), cfg), cfg)
+
+
+def gan_to_waveform(t: torch.Tensor, cfg: SpecConfig, n_iter: int = 100, seed: int = 0) -> torch.Tensor:
+    """(B, 1, F, T) GAN tensor -> (B, L) peak-normalised float32 waveform (Griffin-Lim)."""
+    return reconstruct(from_gan_tensor(t, cfg), cfg, n_iter=n_iter, seed=seed)

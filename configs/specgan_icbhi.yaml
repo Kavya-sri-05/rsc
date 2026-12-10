@@ -1,0 +1,62 @@
+# ---------------------------------------------------------------
+# Module 1 Part 2 (revised): conditional spectrogram GAN for ICBHI minority-class synthesis.
+# Same data, strict patient-disjoint splits and leakage guards as configs/gan_icbhi.yaml.
+# Override from the CLI:  --set train.batch_size=8
+# ---------------------------------------------------------------
+seed: 42
+
+data:
+  processed_root: data/processed_recovered
+  manifest_train: icbhi/cycle/manifest_train.csv
+  preprocess_config: configs/preprocess_recovered.yaml
+  splits_dir: data/splits/icbhi
+  synthetic_root: data/synthetic
+  protocol: strict
+  val_fraction: 0.15
+  split_seed: 42
+  split_candidates: 20000
+  classes: [Normal, Crackle, Wheeze, Both]
+  sample_len: 128000          # 8 s @ 16 kHz (Member 1)
+  sr: 16000
+  normalize: peak
+
+spec:                         # selected in docs/module1_part2_specgan.md (feasibility study)
+  n_fft: 512                  # 32 ms periodic Hann window, 31.25 Hz bins
+  hop: 128                    # 8 ms
+  floor: 1.0e-5               # log floor; fixed map [log floor, log(n_fft/2)] -> [-1, 1]
+  gl_iters: 100               # Griffin-Lim iterations (fast GL, momentum 0.99)
+
+model:
+  latent_dim: 128
+  embed_dim: 128              # class embedding feeding conditional BatchNorm in every G block
+  g_channels: [256, 256, 128, 64, 32, 16]   # 6 up-blocks: (4, T0) -> (256, 64*T0), cropped
+  d_channels: [16, 32, 64, 128, 256, 256]   # 6 residual down-blocks, spectral norm, projection
+
+train:
+  batch_size: 8               # chosen after src.specgan.memprobe
+  n_critic: 2                 # D updates per G update (BigGAN-style)
+  lr_g: 1.0e-4
+  lr_d: 4.0e-4                # two-time-scale update rule
+  betas: [0.0, 0.999]
+  ema_decay: 0.999
+  ema_warmup: true
+  balanced_sampling: true
+  max_steps: 1000
+  log_every: 10
+  sample_every: 250
+  ckpt_every: 100
+  keep_every: 500
+  samples_per_class: 2
+  num_workers: 0
+  cudnn_benchmark: false     # benchmark mode tried >1 GB workspaces and failed on 4 GB
+  amp: bf16                   # bf16 autocast (see src.specgan.memprobe); none = fp32
+  device: auto
+  out_dir: runs/specgan
+  ckpt_dir: checkpoints/specgan
+
+eval:
+  diag_cnn_out_dir: runs/gan  # reuse the frozen diagnostic CNN (sha256 prefix ad55d9fef93479b5)
+
+runtime:
+  cache_dir: runs/.cache
+  prevent_sleep: true
