@@ -466,3 +466,59 @@ def test_aux_enabled_with_zero_weight_rejected(fake_data):
     build_splits(cfg)
     with pytest.raises(ValueError):
         train(cfg, "bad")
+
+
+# ----------------------------------------------------------------------------- gradient-balanced aux
+def test_grad_balancer_bounds_nan_and_ema():
+    from src.gan.losses import GradBalancer
+    ref = torch.nn.Parameter(torch.ones(3))
+    b = GradBalancer(target_ratio=0.5, w_min=1.0, w_max=100.0, beta=0.5)
+    w, info = b.update((ref * 10).sum(), (ref * 1).sum(), ref)      # raw = 0.5*10/1 = 5
+    assert w == pytest.approx(5.0) and info["weight_raw"] == pytest.approx(5.0)
+    w, _ = b.update((ref * 1e6).sum(), (ref * 1).sum(), ref)         # raw clipped to 100
+    assert w == pytest.approx(0.5 * 5 + 0.5 * 100)
+    w, _ = b.update((ref * 1e-9).sum(), (ref * 1).sum(), ref)        # raw clipped to w_min
+    assert w >= 1.0
+    b2 = GradBalancer(w_min=1.0, w_max=50.0)
+    w, info = b2.update((ref * float("nan")).sum(), (ref * 1).sum(), ref)   # NaN -> w_max
+    assert w == pytest.approx(50.0)
+    w, _ = GradBalancer(w_max=50.0).update((ref * 3).sum(), (ref * 0).sum(), ref)  # zero cls grad
+    assert np.isfinite(w) and w <= 50.0
+    b3 = GradBalancer(); b3.load_state_dict(b.state_dict()); assert b3.weight == b.weight
+    with pytest.raises(ValueError):
+        GradBalancer(w_min=10.0, w_max=1.0)
+
+
+def test_train_grad_balanced_logs_and_resumes_exactly(fake_data):
+    from src.gan.train import train
+    cfg = tiny_cfg(fake_data)
+    cfg["model"]["aux_head"] = True
+    cfg["train"].update(aux_balance="grad_norm", lr_d=5e-5, ema_warmup=True)
+    build_splits(cfg)
+    full = copy.deepcopy(cfg); full["train"]["max_steps"] = 4
+    train(full, "bal_full")
+    part = copy.deepcopy(cfg); part["train"]["max_steps"] = 2
+    train(part, "bal_res")
+    train(full, "bal_res", resume="auto")
+    a = torch.load(fake_data / "ckpt" / "bal_full" / "last.pt", weights_only=False)
+    b = torch.load(fake_data / "ckpt" / "bal_res" / "last.pt", weights_only=False)
+    for part_name in ("generator", "critic", "generator_ema"):
+        for k in a[part_name]:
+            assert torch.allclose(a[part_name][k], b[part_name][k], atol=1e-6), (part_name, k)
+    assert a["balancers"]["critic"]["weight"] == pytest.approx(b["balancers"]["critic"]["weight"], rel=1e-5)
+    log = pd.read_csv(fake_data / "runs" / "bal_res" / "train_log.csv")
+    assert {"lambda_d", "lambda_g", "d_ref_grad_adv", "g_ref_grad_cls"} <= set(log.columns)
+    assert ((log["lambda_d"] >= 1.0) & (log["lambda_d"] <= 1e4)).all()
+    assert np.isfinite(log.select_dtypes("number").to_numpy()).all()
+
+
+def test_grad_balance_default_off_and_requires_aux(fake_data):
+    from src.gan.train import train
+    cfg = tiny_cfg(fake_data); build_splits(cfg)
+    train(copy.deepcopy(cfg), "plain")
+    ck = torch.load(fake_data / "ckpt" / "plain" / "last.pt", weights_only=False)
+    assert ck["balancers"] is None
+    assert "lambda_d" not in pd.read_csv(fake_data / "runs" / "plain" / "train_log.csv").columns
+    bad = copy.deepcopy(cfg); bad["train"]["aux_balance"] = "grad_norm"
+    with pytest.raises(ValueError):
+        train(bad, "bad_bal")

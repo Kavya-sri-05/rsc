@@ -204,3 +204,64 @@ GAN-train reaches 0.91 balanced accuracy on real validation, but predicts the sa
 synthetic class (no device shortcut); mean-spectrum class matching is not a valid class test on
 ICBHI (real validation vs real train also matches only 1/4 classes); synthetic clips are dominated
 by low-frequency content (centroid 21-123 Hz vs 214 Hz real).
+
+## 11. Gradient-balanced auxiliary classification (final bounded experiment)
+
+**Measurement first** (`src/gan/grad_probe.py`, real GAN-train batches, aggregate norms only).
+For run `aux_lrd5_w1`, the class-loss gradient was a small and shrinking fraction of the
+adversarial gradient:
+
+| state | G params: cls/adv | G output x: cls/adv | critic trunk: cls/Wasserstein |
+|---|---|---|---|
+| initialisation | 0.065 | - | 0.55 |
+| steps 100-500 | 0.0008-0.003 | 0.002-0.006 | 0.002-0.005 |
+
+The adversarial gradients grew by 10^4-10^5 within 100 steps. A fixed weight of 1.0 therefore
+leaves the class term practically inert, so the loss values alone (CE ~1.4 vs W-loss ~10^2) did
+not misrepresent the imbalance.
+
+**Method** (`losses.GradBalancer`, `train.aux_balance=grad_norm`; default `none` keeps all
+earlier behaviour). This follows the adaptive weight of Esser et al. (2021, VQGAN). At a reference
+parameter, the class weight is
+lambda = clip(0.5 * ||grad adv|| / (||grad cls|| + 1e-8), 1, 1e4), smoothed with an EMA of 0.9
+and detached. A NaN or inf ratio maps to the upper bound. The weight state is checkpointed, and
+resume is exact (tested).
+- Critic reference: the last shared convolution, which feeds both the score and the aux head.
+- Generator reference: the output convolution.
+- Target ratio 0.5 means the class term contributes half the adversarial gradient magnitude.
+  It was set once and not tuned.
+
+**Run** `auxbal_lrd5_gn`: strict protocol, seed 42, batch 8, critic lr 5e-5, EMA warm-up,
+200 steps, with checkpoints at 100 and 200. Training took 4 min. All values stayed finite.
+- lambda_d: about 6.
+- lambda_g: 1.8e3-4.6e3, below the 1e4 cap.
+- Gradient penalty: last-50 mean 198, maximum 813.
+
+**Pre-registered gate at 200 steps** (`src/gan/aux_eval.py`). This evaluates the critic's aux head
+in eval mode on REAL cycles. It requires balanced accuracy >= 0.35 on all real validation cycles
+and on a seeded, stratified 150-per-class GAN-train subsample.
+
+| checkpoint | real val bal. acc. | real val recall N/C/W/B | GAN-train subsample bal. acc. |
+|---|---|---|---|
+| unbalanced control `aux_lrd5_w1`, step 500 | 0.218 | 0.04/0.00/0.11/0.73 | 0.257 |
+| balanced, step 100 | 0.250 | 1.00/0.00/0.00/0.00 | 0.250 |
+| balanced, step 200 | 0.251 | 0.00/0.00/0.00/1.00 | 0.253 |
+
+**Result: gate failed; the run was stopped at 200 steps and not extended to 500, as
+pre-registered.**
+- The aux head predicts a single class for real audio, even when its gradient share is raised by
+  about 3 orders of magnitude.
+- The generator was therefore optimising class CE against a head that carries no class
+  information.
+- Sample quality at step 200 (raw G, diagnostic CNN on synthetic audio):
+  - balanced accuracy 0.25, label swap 0.25
+  - diversity 0.15
+  - Frechet distance 44
+  - periodicity 0.18
+  - spectral centroid 25 Hz vs 214 Hz real
+- These are not better than the controls. The comparison is not step-matched: the controls ran
+  500 steps.
+- Interpretation (hypothesis, untested): the label-free trunk of a WGAN-GP critic, trained for a
+  few hundred steps on about 3.4k cycles from 65 patients, does not learn features that separate
+  the four ICBHI classes. The log-mel diagnostic CNN does separate them on real validation, so the
+  bottleneck is the raw-waveform critic representation, not the labels.

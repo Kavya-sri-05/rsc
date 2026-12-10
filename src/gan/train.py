@@ -117,7 +117,8 @@ def train(cfg: dict, run_name: str, resume: str | None = None) -> dict:
     import torch
 
     from .dataset import assert_training_only, make_loader
-    from .losses import critic_loss, generator_loss, generator_loss_aux
+    from .losses import (GradBalancer, critic_loss, critic_terms, generator_loss,
+                         generator_loss_aux, generator_terms)
     from .models import build_models, count_params
     from .splits import load_split, official_partition_patients
     from ..config import load_config as load_preprocess_config
@@ -155,6 +156,17 @@ def train(cfg: dict, run_name: str, resume: str | None = None) -> dict:
     betas = tuple(t["betas"])
     opt_g = torch.optim.Adam(g.parameters(), lr=float(t["lr_g"]), betas=betas)
     opt_c = torch.optim.Adam(c.parameters(), lr=float(t["lr_d"]), betas=betas)
+    # gradient-balanced auxiliary weights (only with model.aux_head and train.aux_balance)
+    aux_balance = str(t.get("aux_balance", "none"))
+    if aux_balance not in ("none", "grad_norm"):
+        raise ValueError(f"train.aux_balance must be none|grad_norm, got {aux_balance}")
+    if aux_balance == "grad_norm" and not c.has_aux:
+        raise ValueError("train.aux_balance=grad_norm requires model.aux_head=true")
+    bal_kw = dict(target_ratio=float(t.get("aux_target_ratio", 0.5)),
+                  w_min=float(t.get("aux_weight_min", 1.0)), w_max=float(t.get("aux_weight_max", 1e4)),
+                  beta=float(t.get("aux_balance_ema", 0.9)))
+    bal_d = GradBalancer(**bal_kw) if aux_balance == "grad_norm" else None
+    bal_g = GradBalancer(**bal_kw) if aux_balance == "grad_norm" else None
 
     n_fixed = int(t.get("samples_per_class", 2))
     gen = torch.Generator(device="cpu").manual_seed(int(cfg["seed"]) + 1)
@@ -177,6 +189,9 @@ def train(cfg: dict, run_name: str, resume: str | None = None) -> dict:
             g_ema.load_state_dict(ck["generator_ema"])
             opt_g.load_state_dict(ck["opt_g"]); opt_c.load_state_dict(ck["opt_c"])
             sampler.load_state_dict(ck["sampler"]); _set_rng_state(ck["rng"])
+            if bal_d is not None:
+                bal_d.load_state_dict(ck["balancers"]["critic"])
+                bal_g.load_state_dict(ck["balancers"]["generator"])
             fixed_z, fixed_y = ck["fixed_z"], ck["fixed_y"]
             step = int(ck["step"])
             print(f"Resumed from {ckpt_path} at step {step}")
@@ -201,6 +216,9 @@ def train(cfg: dict, run_name: str, resume: str | None = None) -> dict:
     if aux_weight > 0:
         fields = fields[:-3] + ["aux_real_ce", "aux_real_acc", "g_adv", "aux_fake_ce",
                                 "aux_fake_acc"] + fields[-3:]
+    if bal_d is not None:
+        fields = fields[:-3] + ["lambda_d", "lambda_g", "d_ref_grad_adv", "d_ref_grad_cls",
+                                "g_ref_grad_adv", "g_ref_grad_cls"] + fields[-3:]
     if log_path.exists():                     # drop rows beyond the resumed step
         with open(log_path, newline="") as f:
             rows = [r for r in csv.DictReader(f) if int(r["step"]) <= step]
@@ -220,6 +238,8 @@ def train(cfg: dict, run_name: str, resume: str | None = None) -> dict:
                 "rng": _rng_state(), "fixed_z": fixed_z.cpu(), "fixed_y": fixed_y.cpu(),
                 "model_config": cfg["model"], "config": cfg, "config_hash": config_hash(cfg),
                 "data_fingerprint": fingerprint, "classes": classes, "sr": sr,
+                "balancers": None if bal_d is None else {"critic": bal_d.state_dict(),
+                                                         "generator": bal_g.state_dict()},
                 "sample_len": sample_len, "torch_version": torch.__version__}
 
     max_steps, n_critic = int(t["max_steps"]), int(t["n_critic"])
@@ -243,7 +263,14 @@ def train(cfg: dict, run_name: str, resume: str | None = None) -> dict:
                 real, y = real.to(device, non_blocking=True), y.to(device, non_blocking=True)
                 with torch.no_grad():
                     fake = g(g.sample_latent(real.size(0), device), y)
-                loss_c, stats = critic_loss(c, real, fake, y, gp_lambda, aux_weight)
+                if bal_d is not None:      # class weight from measured gradient norms
+                    adv_c, ce_c, stats = critic_terms(c, real, fake, y, gp_lambda)
+                    lam_d, bst = bal_d.update(adv_c, ce_c, c.reference_param())
+                    loss_c = adv_c + lam_d * ce_c
+                    stats |= {"d_loss": loss_c.item(), "lambda_d": lam_d,
+                              "d_ref_grad_adv": bst["ref_grad_adv"], "d_ref_grad_cls": bst["ref_grad_cls"]}
+                else:
+                    loss_c, stats = critic_loss(c, real, fake, y, gp_lambda, aux_weight)
                 opt_c.zero_grad(set_to_none=True)
                 loss_c.backward()
                 stats["d_param_grad_norm"] = _grad_norm(c)
@@ -253,7 +280,13 @@ def train(cfg: dict, run_name: str, resume: str | None = None) -> dict:
 
             c.requires_grad_(False)
             fake = g(g.sample_latent(y.size(0), device), y)
-            if aux_weight > 0:          # adversarial + class-prediction gradient via fakes
+            if bal_g is not None:       # balanced adversarial + class gradient via fakes
+                adv_g, ce_g, aux_g = generator_terms(c, fake, y)
+                lam_g, bst = bal_g.update(adv_g, ce_g, g.reference_param())
+                loss_g = adv_g + lam_g * ce_g
+                aux_g |= {"lambda_g": lam_g, "g_ref_grad_adv": bst["ref_grad_adv"],
+                          "g_ref_grad_cls": bst["ref_grad_cls"]}
+            elif aux_weight > 0:        # adversarial + class-prediction gradient via fakes
                 loss_g, aux_g = generator_loss_aux(c, fake, y, aux_weight)
             else:
                 loss_g, aux_g = generator_loss(c, fake, y), {}

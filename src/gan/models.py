@@ -110,6 +110,10 @@ class ConditionalGenerator(nn.Module):
             h = self.post(h)
         return torch.tanh(h)                                                 # (B, 1, L)
 
+    def reference_param(self) -> torch.nn.Parameter:
+        """Last generator layer before tanh; used to compare per-term gradient magnitudes."""
+        return self.post.weight if hasattr(self, "post") else self.out.weight
+
     def sample_latent(self, n: int, device=None, generator: torch.Generator | None = None):
         return torch.randn(n, self.latent_dim, device=device, generator=generator)
 
@@ -144,6 +148,10 @@ class ConditionalCritic(nn.Module):
         nn.init.normal_(self.proj.weight, std=1.0 / math.sqrt(self.feat_dim))
         if aux_head:
             self.aux = nn.Linear(c_in, n_classes)
+
+    def reference_param(self) -> torch.nn.Parameter:
+        """Weight of the last shared convolution (feeds both the critic score and aux head)."""
+        return [m for m in self.body if isinstance(m, nn.Conv1d)][-1].weight
 
     @property
     def has_aux(self) -> bool:

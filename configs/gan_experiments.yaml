@@ -78,3 +78,32 @@ groups:
         generators: [raw, ema]
         eval_suffix: final
         factor: + auxiliary classification loss (weight 1.0, head on time-pooled critic features)
+
+  # Final bounded experiment: gradient-balanced auxiliary classification (single run).
+  # Stage A trains to 200 steps; pre-registered gate (src.gan.aux_eval on REAL cycles):
+  #   aux balanced accuracy >= 0.35 on real validation AND on the GAN-train subsample,
+  #   finite losses, no GP blow-up. Only if it passes, stage B resumes the SAME run to 500.
+  auxbal200:
+    common: [seed=42, data.protocol=strict, train.batch_size=8, train.max_steps=200,
+             train.log_every=10, train.sample_every=100, train.ckpt_every=100,
+             train.keep_every=100, train.save_audio=false, train.lr_d=5.0e-5,
+             train.ema_warmup=true]
+    experiments:
+      - name: auxbal_lrd5_gn
+        overrides: [model.aux_head=true, train.aux_balance=grad_norm, train.aux_target_ratio=0.5,
+                    train.aux_weight_min=1.0, train.aux_weight_max=10000.0, train.aux_balance_ema=0.9]
+        generators: [raw]
+        eval_suffix: gate200
+        factor: + gradient-balanced auxiliary classification (target ratio 0.5, weight in [1, 1e4])
+  auxbal500:
+    common: [seed=42, data.protocol=strict, train.batch_size=8, train.max_steps=500,
+             train.log_every=10, train.sample_every=100, train.ckpt_every=100,
+             train.keep_every=100, train.save_audio=false, train.lr_d=5.0e-5,
+             train.ema_warmup=true]
+    experiments:
+      - name: auxbal_lrd5_gn
+        overrides: [model.aux_head=true, train.aux_balance=grad_norm, train.aux_target_ratio=0.5,
+                    train.aux_weight_min=1.0, train.aux_weight_max=10000.0, train.aux_balance_ema=0.9]
+        generators: [raw, ema]
+        eval_suffix: final
+        factor: + gradient-balanced auxiliary classification (target ratio 0.5, weight in [1, 1e4])
