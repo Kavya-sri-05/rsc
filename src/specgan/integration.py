@@ -1,7 +1,13 @@
 """Optional merge of real training cycles with GAN-generated cycles (training only).
 
-    python -m src.specgan.integration --synthetic-dir <dir> [<dir> ...] \
-        --out data/synthetic_specgan_preview/merged/manifest_gan_train_plus_synthetic.csv
+    python -m src.specgan.integration --out data/merged/manifest_gan_train_real_only.csv      # real only
+    python -m src.specgan.integration --synthetic-dir <dir> [<dir> ...] --out <merged.csv>    # + validated
+
+DEFAULT = SAFE: only synthetic rows with quality_status == "validated" are merged; rows that are
+unvalidated (or come from a manifest without that column, e.g. the waveform GAN) are dropped
+and counted. ``--include-unvalidated`` exists only for pipeline testing and must not be used
+for model training. With no --synthetic-dir the output is the real strict-train manifest with
+the extra columns, so downstream code can use one loader with or without synthetic data.
 
 For downstream members (Member 3 onward). Real rows come from the strict GAN-train split,
 i.e. the patient-disjoint training partition; validation and official-test patients are
@@ -37,7 +43,8 @@ def _rel(path: Path) -> str:
 
 def merge_training_manifest(real: pd.DataFrame, real_root: Path, synthetic_dirs: list[Path],
                             classes: list[str], forbidden_patients: set[str],
-                            max_synthetic_per_class: dict[str, int] | None = None) -> pd.DataFrame:
+                            max_synthetic_per_class: dict[str, int] | None = None,
+                            include_unvalidated: bool = False) -> pd.DataFrame:
     if real["patient_id"].astype(str).isin(forbidden_patients).any():
         raise ValueError("real rows include validation/test patients; refusing to merge")
     if set(real["split"]) != {"train"}:
@@ -48,7 +55,8 @@ def merge_training_manifest(real: pd.DataFrame, real_root: Path, synthetic_dirs:
         if c != "synthetic":
             real[c] = None
     real["data_root"] = _rel(real_root)
-    parts = [real]
+    real["quality_status"] = "real"
+    parts, excluded = [real], 0
     for d in synthetic_dirs:
         s = pd.read_csv(Path(d) / "manifest_train_synthetic.csv")
         validate_synthetic_manifest(s)
@@ -57,6 +65,12 @@ def merge_training_manifest(real: pd.DataFrame, real_root: Path, synthetic_dirs:
         if not (s["label_id"] == s["label_name"].map({c: i for i, c in enumerate(classes)})).all():
             raise ValueError(f"{d}: label_id does not match the class order {classes}")
         s["data_root"] = _rel(Path(d))
+        if "quality_status" not in s.columns:
+            s["quality_status"] = "unvalidated"
+        ok = s["quality_status"].eq("validated")
+        excluded += int((~ok).sum())
+        if not include_unvalidated:
+            s = s[ok]
         parts.append(s)
     out = pd.concat(parts, ignore_index=True)
     syn = out["synthetic"].astype(bool)
@@ -71,12 +85,16 @@ def merge_training_manifest(real: pd.DataFrame, real_root: Path, synthetic_dirs:
         raise ValueError("duplicate sample_id after merge")
     if out.loc[syn, "patient_id"].notna().any():
         raise ValueError("synthetic rows must have null patient_id")
+    out.attrs["n_unvalidated_seen"] = excluded
+    out.attrs["include_unvalidated"] = include_unvalidated
     return out
 
 
 def summary(df: pd.DataFrame) -> dict:
     syn = df["synthetic"].astype(bool)
     return {"n_rows": len(df), "n_real": int((~syn).sum()), "n_synthetic": int(syn.sum()),
+            "n_unvalidated_synthetic_seen": df.attrs.get("n_unvalidated_seen", 0),
+            "unvalidated_included": df.attrs.get("include_unvalidated", False),
             "real_per_class": df[~syn]["label_name"].value_counts().to_dict(),
             "synthetic_per_class": df[syn]["label_name"].value_counts().to_dict()}
 
@@ -86,8 +104,10 @@ def main() -> None:
     from ..gan.splits import load_split, official_partition_patients
     from .train import load_config
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--synthetic-dir", nargs="+", required=True)
+    ap.add_argument("--synthetic-dir", nargs="*", default=[])
     ap.add_argument("--out", required=True)
+    ap.add_argument("--include-unvalidated", action="store_true",
+                    help="pipeline testing only; never for model training")
     a = ap.parse_args()
     cfg = load_config(None, ["data.protocol=strict"])
     d = cfg["data"]
@@ -97,7 +117,8 @@ def main() -> None:
                                          pcfg["icbhi"]["split_file_name"])["test"]
     forbidden = set(val["patient_id"].astype(str)) | {str(p) for p in test_p}
     out = merge_training_manifest(gan_train, project_path(d["processed_root"]),
-                                  [Path(x) for x in a.synthetic_dir], list(d["classes"]), forbidden)
+                                  [Path(x) for x in a.synthetic_dir], list(d["classes"]), forbidden,
+                                  include_unvalidated=a.include_unvalidated)
     dst = project_path(a.out)
     if dst.exists():
         raise FileExistsError(f"{dst} exists; refusing to overwrite")

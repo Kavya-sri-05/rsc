@@ -236,9 +236,20 @@ def test_merge_training_manifest_is_leakage_safe(tmp_path):
     classes = ["Normal", "Crackle", "Wheeze", "Both"]
     real = pd.DataFrame({"sample_id": ["a", "b"], "npy_path": ["x.npy", "y.npy"], "split": ["train"] * 2,
                          "label_id": [0, 1], "label_name": ["Normal", "Crackle"], "patient_id": [101, 102]})
-    d = _syn_dir(tmp_path, "s1", ["Crackle", "Both"])
+    d = _syn_dir(tmp_path, "s1", ["Crackle", "Both"])           # no quality_status -> unvalidated
+    # default: unvalidated synthetic rows are excluded; real-only path works with no dirs
+    for dirs in ([d], []):
+        safe = merge_training_manifest(real, tmp_path / "real", dirs, classes, {"999"})
+        assert summary(safe)["n_synthetic"] == 0 and summary(safe)["n_real"] == 2
+        assert not safe["synthetic"].astype(bool).any()
+    assert summary(merge_training_manifest(real, tmp_path, [d], classes, {"999"}))[
+        "n_unvalidated_synthetic_seen"] == 4
+    v = tmp_path / "s2"; v.mkdir()                               # a validated manifest is merged
+    m = pd.read_csv(d / "manifest_train_synthetic.csv"); m["quality_status"] = "validated"
+    m.to_csv(v / "manifest_train_synthetic.csv", index=False)
+    assert summary(merge_training_manifest(real, tmp_path, [v], classes, {"999"}))["n_synthetic"] == 4
     out = merge_training_manifest(real, tmp_path / "real", [d], classes, forbidden_patients={"999"},
-                                  max_synthetic_per_class={"Crackle": 1})
+                                  max_synthetic_per_class={"Crackle": 1}, include_unvalidated=True)
     s = summary(out)
     assert s["n_real"] == 2 and s["synthetic_per_class"] == {"Crackle": 1, "Both": 2}
     assert out.loc[~out["synthetic"].astype(bool), "patient_id"].notna().all()
@@ -247,9 +258,9 @@ def test_merge_training_manifest_is_leakage_safe(tmp_path):
     with pytest.raises(ValueError):                       # validation/test patient in "real"
         merge_training_manifest(real, tmp_path, [d], classes, forbidden_patients={"101"})
     with pytest.raises(ValueError):                       # duplicate synthetic directory
-        merge_training_manifest(real, tmp_path, [d, d], classes, forbidden_patients=set())
+        merge_training_manifest(real, tmp_path, [d, d], classes, forbidden_patients=set(), include_unvalidated=True)
     with pytest.raises(ValueError):                       # class order mismatch
-        merge_training_manifest(real, tmp_path, [d], ["Normal", "Both", "Wheeze", "Crackle"], set())
+        merge_training_manifest(real, tmp_path, [d], ["Normal", "Both", "Wheeze", "Crackle"], set(), include_unvalidated=True)
 
 
 def test_synthetic_rows_icbhi_unchanged_and_sprsound_supported(tmp_path):
