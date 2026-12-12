@@ -277,3 +277,12 @@ def test_synthetic_rows_icbhi_unchanged_and_sprsound_supported(tmp_path):
     validate_synthetic_manifest(pd.DataFrame([spr]))
     with pytest.raises(ValueError):
         make_rows(label_name="Rhonchi", label_id=1, dataset="sprsound", **kw)   # flags required
+
+
+def test_chunked_generation_matches_full_batch():
+    from src.specgan.evaluate import generate_tensors
+    torch.manual_seed(0)
+    g = SpecGenerator(4, (32, 64), 8, 8, (16, 8, 4)).eval()
+    z, y = torch.randn(6, 8), torch.tensor([0, 1, 2, 3, 0, 1])
+    with torch.no_grad():
+        assert torch.allclose(generate_tensors(g, z, y, chunk=4), g(z, y), atol=1e-5)

@@ -2,16 +2,17 @@
 
 ## Handover summary (read this first)
 
-**Status of experimental validation: incomplete.**
-- Implementation, unit tests and the integration pipeline are complete.
-- Spectrogram-GAN training is incomplete. The run reached step 460; the last resumable
-  checkpoint is step 400 of a planned 1000. It is paused because of host memory (§8).
-- Realistic or class-specific generation is **unvalidated**: no checkpoint has been evaluated.
+**Status: pilot complete, quality criteria NOT met. No synthetic audio is approved for training.**
+- Implementation, unit tests, integration pipeline and the planned 1000-step pilot are complete.
+- The step-500 and step-1000 checkpoints were evaluated against the criteria fixed before
+  training. Both fail. The best one (step 1000, EMA) passes 3 of 6: conditioning, memorisation
+  and stability. It fails diversity, acoustic descriptors and fidelity (§8).
+- Realistic generation is **not supported by the evidence**.
 - Any benefit to downstream classification is **unknown**: no downstream experiment has been run.
 - SPRSound is **partially implemented**: manifest/provenance helpers only. No preprocessed data,
   split function or experiments exist (§10).
-- No synthetic dataset has been produced. The only synthetic files are an 8-cycle pipeline-test
-  preview marked `quality_status=unvalidated`, which stays local.
+- No synthetic dataset has been produced. The only synthetic files are evaluation
+  clips and two 8-cycle pipeline-test previews marked `quality_status=unvalidated`, which stay local.
 
 **Member 3 does not need the GAN to proceed.** Use Member 1's preprocessed ICBHI arrays and
 manifests exactly as before (`data/processed_recovered/icbhi/cycle/manifest_{train,test}.csv`,
@@ -184,47 +185,97 @@ Outputs, all gitignored and on E:
 
 ## 8. Pilot status (`specgan_pilot`, strict, seed 42, batch 8, planned 1000 G updates)
 
-**Training reached step 460; the last resumable checkpoint is step 400.**
-- The laptop crashed (C: drive full during a software update) between steps 460 and 470.
-- `checkpoints/specgan/specgan_pilot/last.pt` (step 400) was verified intact:
-  - all weights and Adam states finite;
-  - Adam step counts 400 (G) and 800 (D);
-  - sampler and RNG states present;
-  - data fingerprint, model, spectrogram and config hash identical to the current config.
-- No step-500 checkpoint exists.
+**All 1000 planned generator updates completed; the pre-registered criteria are not met.**
 
-**Resuming is blocked by host memory, not by the code.** Windows commit memory had 0.55-2.9 GB
-free, against at least 4 GB needed for a CUDA training process. The page file is system-managed
-on C: at 2.6 GB.
+Run history:
+- Session 1 stopped after step 460 when the laptop crashed (C: drive full).
+- The run was resumed from the step-400 checkpoint with the same configuration. Only
+  `ckpt_every` changed (100 -> 50), which affects saving, not training. Steps 410-460 reproduced
+  the first session's log exactly, so this is one continuous run.
+- One resume attempt was stopped at step 440 when an unrelated HP background service
+  (`HPSysInfoCap`) took about 16 GB of commit memory. It was discarded.
+- The evaluator's generator forward pass was split into chunks of 4 to fit in 4 GB. Latents,
+  sample sizes, metrics and `criteria.json` were not changed.
 
-**Evaluation of the step-400 checkpoint is also blocked.** Two CPU-only attempts (32 and 16
-clips per class) were stopped by a resource watchdog when free commit fell below 0.4 / 0.5 GB,
-during the real-reference stage. No evaluation numbers exist. The pre-registered
-`criteria.json` is unchanged.
+### Results against the fixed criteria
 
-Training log, steps 10-460 (no evaluation):
+48 synthetic cycles per class, 32 latents for the label swap, all inverted with Griffin-Lim.
+References are up to 48 real cycles per class from strict GAN-train and validation.
 
-| step | D hinge loss | D(real) | D(fake) | fake tensor std | real tensor std |
+| criterion | threshold | 500 EMA | 500 raw | 1000 EMA | 1000 raw |
 |---|---|---|---|---|---|
-| 100 | 2.00 | -0.18 | -0.21 | 0.30 | 0.30 |
-| 200 | 2.00 | -0.25 | -0.25 | 0.33 | 0.30 |
-| 300 | 1.99 | 0.11 | 0.02 | 0.26 | 0.29 |
-| 400 | 1.97 | -0.22 | -0.29 | 0.26 | 0.27 |
-| 460 | 1.92 | -0.25 | -0.48 | 0.24 | 0.28 |
+| C1 CNN balanced accuracy | >= 0.35 | 0.26 | 0.22 | **0.47** | 0.22 |
+| C1 label-swap match | >= 0.35 | 0.25 | 0.21 | **0.48** | 0.23 |
+| C2 diversity, log-mel (worst class) | >= 0.50 | 0.29 | 0.36 | 0.30 | 0.28 |
+| C2 diversity, CNN embedding (worst class) | >= 0.50 | 0.49 | 0.48 | 0.45 | 0.52 |
+| C3 descriptors inside real p10-p90 | >= 0.80 | 0.25 | 0.25 | 0.63 | 0.50 |
+| C4 near-copies of training cycles | <= 0.10 | 0.00 | 0.00 | 0.00 | 0.00 |
+| C5 Frechet distance to reconstructed real | <= 6.06 | 95.4 | 69.8 | 21.1 | 20.6 |
+| C6 stability | finite, std >= 0.05 | pass | pass | pass | pass |
+| **criteria passed (of 6)** | all | 2 | 2 | **3** | 2 |
 
-- All values are finite, and the tensor statistics stay close to real.
-- The discriminator stayed near the hinge "no separation" point (loss about 2) until roughly
-  step 400. It then began to separate (D(fake) falling).
-- These values say nothing about audio quality, class conditioning or diversity. **No claim of
-  realistic or class-specific generation is made.**
+Reference: on real validation audio the diagnostic CNN scores 0.43 (original) and 0.42
+(Griffin-Lim). Real validation vs real train Frechet distance is 2.0.
 
-**Comparison with the waveform GAN:** only training behaviour can be compared.
-- The waveform GAN had all-finite logs, but its critic input-gradient norm was about 5 and every
-  configuration failed its class-conditioning gate (`module1_part2_gan.md`, §§8-11).
-- A quality comparison needs the spectrogram-GAN evaluation that is blocked above.
+### Acoustic descriptors, step 1000 EMA (class medians)
+
+Real = Griffin-Lim reconstructions of real training cycles, i.e. the generator's ceiling.
+
+| | Normal real / syn | Crackle real / syn | Wheeze real / syn | Both real / syn |
+|---|---|---|---|---|
+| breathing periodicity | 0.62 / 0.30 | 0.63 / 0.30 | 0.60 / 0.31 | 0.59 / 0.27 |
+| envelope modulation | 0.64 / 0.46 | 0.61 / 0.52 | 0.56 / 0.48 | 0.62 / 0.46 |
+| spectral centroid (Hz) | 214 / 636 | 273 / 839 | 181 / 330 | 273 / 515 |
+| transients per second | 2.3 / 1.0 | 2.4 / 1.1 | 5.1 / 1.1 | 1.9 / 0.8 |
+| local (wheeze) tonality (dB) | 16.4 / 20.6 | 14.8 / 18.9 | 18.1 / 21.7 | 18.3 / 19.7 |
+| stationary tonal lines (dB) | 3.9 / 8.9 | 3.5 / 8.7 | 4.1 / 9.6 | 4.9 / 7.5 |
+
+### Interpretation
+
+- **Class conditioning: partial and not robust.** Only the step-1000 EMA generator passes C1. The
+  raw generator at the same step is at chance. Recall is uneven: Crackle 0.88, Both 0.83,
+  Wheeze 0.17, Normal 0.00. The CNN is weak on real audio, and the synthetic audio lies far from
+  the data it was trained on, so its predictions are weak evidence.
+- **Breathing structure: not reproduced.** Periodicity is about half the real value in every class.
+- **Crackles: weak.** Transient rates are inside the wide real range but about half the real
+  median, and as high for Wheeze as for Crackle.
+- **Wheezes: not class-specific.** Tonality is raised in every class, including Normal and Crackle.
+  Stationary tonal lines are about twice the level in reconstructed real audio. Griffin-Lim
+  lowers this measure on real audio, so the excess comes from the generator.
+- **Diversity: too low** in log-mel space for Normal, Crackle and Both.
+- **Memorisation:** no near-copies found by this one embedding-distance test. Because synthetic
+  audio is far from all real audio, this is weak evidence.
+- Step 1000 is better than step 500 on C1, C3 and C5. One run with one seed cannot show whether
+  longer training would pass.
+- No formal listening test has been done.
+
+### Comparison with the waveform GAN (indicative only)
+
+The waveform runs stopped at 500 steps or fewer, and sample counts differ.
+
+| | waveform GAN (500-step runs, raw) | spectrogram GAN (step 1000, EMA) |
+|---|---|---|
+| CNN balanced accuracy | 0.25-0.36 (0.36 not replicated) | 0.47 (raw: 0.22) |
+| label-swap match | 0.25-0.30 | 0.48 (raw: 0.23) |
+| Frechet distance to real train | 34-44 | 21 |
+| breathing periodicity (real about 0.6) | 0.26-0.44 | 0.27-0.31 |
+| spectral centroid (real 181-274 Hz by class) | 27-50 Hz | 330-839 Hz |
+
+The spectrogram GAN is closer to real audio in the CNN embedding and shows the first sign of class
+conditioning, but its breathing structure is no better. Neither model is suitable for augmentation.
+
+### Resources
+
+- Training: 1.39 GB peak GPU memory allocated (1.65 GB reserved), 1.3-1.4 s/step.
+- Host commit memory used by training: **about 4.3-5.5 GB**. Start with at least 6 GB free, and
+  10 GB free on C: because the page file grows there.
+- The NVIDIA driver was updated by Windows (581.83 -> 610.91) after the step-500 evaluation and
+  before the step-1000 evaluation. Training used 581.83 throughout.
 
 **Preview** (`data/synthetic_specgan_preview/icbhi/cycle/specgan_pilot_s400_seed7/`):
-- 2 cycles per class from the step-400 EMA generator, marked `quality_status=unvalidated`.
+- 2 cycles per class from the step-400 EMA generator, marked `quality_status=unvalidated`. The same
+  check on step 1000 (`specgan_pilot_s1000_seed7/`) gave the same result: all_ok, and all 8 rows
+  excluded by the default merge.
 - Purpose: to exercise the pipeline, not as data for training.
 - `contract_check.json`: all_ok. 128000 samples, float32, finite, peak 1. Manifest columns are a
   superset of Member 1's. patient_id is null, split is train, sample_ids are unique.
@@ -280,26 +331,22 @@ Still required before any SPRSound run:
 
 ## 11. Limitations
 
-- The pilot is incomplete: 460 of 1000 steps, with a resumable checkpoint at 400. Generation
-  quality is **unknown**, and no synthetic data is validated.
+- The pilot failed its quality criteria (§8). It is a single run with one seed, and no synthetic
+  data is validated.
 - Griffin-Lim artefacts (§4) are part of every synthetic waveform. Synthetic audio should be
   compared with Griffin-Lim-reconstructed real audio as well as originals (built into
   `evaluate.py`).
 - The diagnostic CNN reaches 0.43-0.46 balanced accuracy on real validation, so it gives weak
   evidence of class conditioning. Listening remains necessary.
-- Host memory on this laptop (16 GB RAM, a 2.6 GB page file on a nearly full C:) limits training
-  and even CPU evaluation.
+- Host memory on this laptop (16 GB RAM, page file on a nearly full C:) limits training. Background
+  services and Windows Update interrupted runs; check free commit memory first.
 
 ## 12. Remaining steps
 
-1. Free at least 4 GB of commit memory. Either close background programs, or put an 8-16 GB page
-   file on E: (System Properties → Performance → Virtual memory: press **Set** before OK, then
-   restart).
-2. `python -m src.specgan.train --run-name specgan_pilot --resume auto`: steps 400 → 1000, about
-   13 minutes.
-3. Evaluate the step-500 and step-1000 checkpoints (EMA and raw) against the existing
-   `criteria.json` (§7).
-4. Only if all of C1-C6 pass: generate the agreed number of minority-class cycles with
-   `--quality-status validated`, run the contract check and merge, and update this document.
-   Otherwise report a negative result. Downstream members then use real data with class
-   weighting or balanced sampling.
+1. Downstream members proceed with real data only, handling class imbalance with class-weighted
+   loss or balanced sampling plus the conventional augmentations owned by Members 3 and 4.
+2. Report the GAN in the project as an evaluated negative result: pipeline complete, audio quality
+   insufficient.
+3. Optional, only by team decision: resume this run beyond 1000 steps. Set a new step limit in
+   advance and keep the same `criteria.json`. Nothing in §8 guarantees improvement.
+4. SPRSound: see §10.

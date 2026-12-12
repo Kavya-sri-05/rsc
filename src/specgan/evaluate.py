@@ -23,7 +23,7 @@ import numpy as np
 
 from ..gan.evaluate import _feat_matrix, _nn_dist, _pairwise_mean, frechet_distance
 from ..gan.train import configure_cache_dirs
-from ..gan.utils import project_path, write_json
+from ..gan.utils import keep_system_awake, project_path, write_json
 from .recon_feasibility import crackle_proxies, wheeze_tonality_db
 from .train import load_config, save_tensor_grid
 
@@ -142,6 +142,15 @@ def _ratio_div(a: np.ndarray, b: np.ndarray) -> float:
     return _pairwise_mean(a) / max(_pairwise_mean(b), 1e-9)
 
 
+def generate_tensors(g, z, y, chunk: int = 4):
+    """Generator forward in small chunks (a fp32 batch of 32 needs ~4 GB). G is in eval mode, so
+    samples do not depend on the chunk size. Returns a CPU float32 tensor."""
+    import torch
+    with torch.no_grad():
+        return torch.cat([g(z[i:i + chunk], y[i:i + chunk]).float().cpu()
+                          for i in range(0, len(z), chunk)])
+
+
 def evaluate_checkpoint(ref: Reference, criteria: dict, checkpoint: Path, run_dir: Path,
                         use_ema: bool = True, n_syn: int = 48, seed: int = 123,
                         n_audio: int = 4) -> dict:
@@ -168,14 +177,17 @@ def evaluate_checkpoint(ref: Reference, criteria: dict, checkpoint: Path, run_di
         for ci in range(len(cl)):
             for b0 in range(0, n_syn, 16):
                 b = min(16, n_syn - b0)
-                t = g(torch.randn(b, g.latent_dim, generator=gen).to(dev),
-                      torch.full((b,), ci, device=dev)).float()
-                tens.append(t.cpu()); ys += [ci] * b
-                waves.append(gan_to_waveform(t, ref.sc, ref.gl_iters).cpu().numpy())
+                t = generate_tensors(g, torch.randn(b, g.latent_dim, generator=gen).to(dev),
+                                     torch.full((b,), ci, device=dev))
+                tens.append(t); ys += [ci] * b
+                waves.append(gan_to_waveform(t.to(dev), ref.sc, ref.gl_iters).cpu().numpy())
         n_sw = 32
         z = torch.randn(n_sw, g.latent_dim, generator=gen).to(dev)
-        swap = [gan_to_waveform(g(z, torch.full((n_sw,), ci, device=dev)).float(), ref.sc,
-                                ref.gl_iters).cpu().numpy() for ci in range(len(cl))]
+        swap = [gan_to_waveform(generate_tensors(g, z, torch.full((n_sw,), ci, device=dev)).to(dev),
+                                ref.sc, ref.gl_iters).cpu().numpy() for ci in range(len(cl))]
+    del g
+    if dev.type == "cuda":
+        torch.cuda.empty_cache()
     tens, x, y = torch.cat(tens), np.concatenate(waves), np.array(ys)
     fmt = {"shape": list(x.shape), "dtype": str(x.dtype), "finite": bool(np.isfinite(x).all()),
            "peak_abs_max_dev_from_1": float(np.abs(np.abs(x).max(1) - 1).max())}
@@ -321,6 +333,7 @@ def main() -> None:
     a = ap.parse_args()
     cfg = load_config(a.config, ["data.protocol=strict"])
     configure_cache_dirs(cfg)
+    keep_system_awake(True)
     run_dir = project_path(cfg["train"]["out_dir"]) / a.run_name
     run_dir.mkdir(parents=True, exist_ok=True)
     ref = Reference(cfg, a.n_ref)
