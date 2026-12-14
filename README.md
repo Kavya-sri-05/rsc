@@ -225,3 +225,132 @@ environment and caches; the empty `data/` folders are kept via `.gitkeep`.
 | `ModuleNotFoundError: src` | Run commands from the project root with `python -m src.<module>` |
 | Slow processing | Use `--workers 4` (or your CPU core count) |
 | `librosa`/`soundfile` install problems on Linux | `sudo apt install libsndfile1` |
+
+---
+
+## 8. Module 1 Part 2: Conditional GAN (Member 2)
+
+**Purpose:** optional, **training-only** augmentation of minority classes with class-conditional
+GAN audio. Output matches this module's format exactly (16 kHz mono float32, 128000 samples,
+peak-normalised). The preprocessing above is reused unchanged.
+
+> **Status: the pipeline works, but synthetic audio quality is NOT sufficient. No synthetic
+> audio is approved for training.** Later modules can (and currently should) use the real
+> data only. No GAN checkpoint is needed for that.
+
+| Part | Implemented in | Result |
+|---|---|---|
+| Conditional waveform GAN (WaveGAN generator, WGAN-GP critic) | `src/gan/` | Negative baseline: no reproducible class conditioning |
+| Conditional spectrogram GAN + Griffin-Lim reconstruction (final approach) | `src/specgan/` | ICBHI pilot: 3 of 6 pre-registered quality criteria passed |
+| Patient-wise GAN-train / validation splits, leakage guards | `src/gan/splits.py`, `src/specgan/protocols.py`, `src/specgan/sprsound.py` | 0 patient overlap (checked on real data) |
+| Synthetic manifests with provenance; optional real + synthetic merge | `src/gan/synthetic.py`, `src/specgan/integration.py` | Unvalidated synthetic rows are excluded by default |
+| Configs | `configs/gan_icbhi.yaml`, `configs/specgan_icbhi.yaml`, `configs/specgan_sprsound.yaml` | |
+
+### 8.1 Extra dependencies (only needed to run the GAN)
+```bash
+pip install -r requirements-gan.txt --index-url https://download.pytorch.org/whl/cu130 --extra-index-url https://pypi.org/simple
+```
+Verified with Python 3.14.3, torch 2.14.1+cu130 and an RTX 2050 (4 GB). The training settings
+(batch 8, bf16) are sized for that GPU.
+
+### 8.2 Data used
+
+| Dataset | Real data used by the GAN | Notes |
+|---|---|---|
+| ICBHI | `data/processed_recovered/icbhi/cycle/` | Recovery re-run of this module with `--workers 1` (an earlier parallel run skipped 31 recordings). Shared clips are bit-identical to `data/processed`. |
+| SPRSound | `data/processed/sprsound/<event\|record>/` | Standard output of Step 7. |
+
+```bash
+python -m src.preprocess --config configs/preprocess_recovered.yaml --dataset icbhi --workers 1
+python -m src.preprocess --dataset sprsound --workers 1
+```
+> Caution: `--limit N` (Step 6) rewrites `manifest_<split>.csv` in the processed folder with only
+> N recordings. Use it with a separate `processed_dir`, or re-run the full preprocessing afterwards.
+
+**GAN data protocol** (official test data is never used for training, validation or tuning):
+- **GAN-train / validation:** about 15% of the *training* patients are held out as validation,
+  seed 42.
+- **`strict` (default):** also removes training patients who appear in any official test set.
+- For SPRSound the classification task must be chosen explicitly, with
+  `--set data.task=1-1|1-2|2-1|2-2`. **The team has not fixed the task yet.**
+
+### 8.3 Commands (run from the project root after the preprocessing above)
+```bash
+# patient-wise splits (written to data/splits/...)
+python -m src.gan.splits                                                      # ICBHI: strict + official
+python -m src.specgan.protocols --config configs/specgan_sprsound.yaml --set data.task=1-2
+
+# conditional spectrogram GAN (final approach), ICBHI
+python -m src.specgan.evaluate --run-name <run> --criteria-only               # fix quality criteria first
+python -m src.specgan.train --run-name <run> [--resume auto]
+python -m src.specgan.evaluate --run-name <run> --checkpoint checkpoints/specgan/<run>/step_0001000.pt
+python -m src.specgan.generate --checkpoint checkpoints/specgan/<run>/step_0001000.pt \
+    --counts Crackle=8 Wheeze=8 Both=8 --seed 7          # -> data/synthetic_specgan_preview/, quality_status=unvalidated
+python -m src.specgan.contract_check --synthetic-dir data/synthetic_specgan_preview/icbhi/cycle/<run>_s1000_seed7
+
+# conditional waveform GAN (baseline), ICBHI
+python -m src.gan.diag_cnn --protocol strict                                  # frozen evaluation CNN
+python -m src.gan.train --run-name <run>
+python -m src.gan.evaluate --run-name <run>
+python -m src.gan.generate --checkpoint checkpoints/gan/<run>/last.pt --counts Crackle=8 Wheeze=8 Both=8 --seed 7
+
+# SPRSound checks (aggregate output only)
+python -m src.specgan.sprsound_check                                          # raw-release audit
+python -m src.specgan.sprsound_validate                                       # arrays, labels, splits, representation
+
+# tests
+python -m pytest -q tests/
+```
+Checkpoints, run outputs, splits and synthetic audio go to `checkpoints/`, `runs/` and `data/`.
+All of these are gitignored. SPRSound GAN training uses `--config configs/specgan_sprsound.yaml`
+plus a task, but it has not been run beyond a smoke test (see 8.5).
+
+### 8.4 For Member 3: real-only training data
+Nothing from the GAN is required. Use the manifests in section 4 as they are.
+- ICBHI: `data/processed_recovered/icbhi/cycle/manifest_{train,test}.csv`, or `data/processed/...`.
+- SPRSound: `data/processed/sprsound/<level>/manifest_<split>.csv`.
+- In the SPRSound manifests `label_binary` / `label_3class` are stored as floats (e.g. `1.0`);
+  cast them to `int`.
+
+Optionally, one leakage-checked manifest of the strict GAN-train patients, which the same loader
+can later reuse with validated synthetic rows. The command refuses to overwrite an existing `--out` file:
+```bash
+python -m src.specgan.integration --out data/merged/icbhi_real_only.csv
+python -m src.specgan.integration --config configs/specgan_sprsound.yaml --set data.task=1-2 \
+    --out data/merged/sprsound_task1-2_real_only.csv
+```
+```python
+import numpy as np, pandas as pd
+df = pd.read_csv("data/merged/icbhi_real_only.csv")
+x = np.load(f"{df.data_root[0]}/{df.npy_path[0]}")      # (128000,) float32
+```
+- Synthetic rows have `synthetic=True`, a null `patient_id` and `split=train`, and carry
+  generator provenance.
+- **Only rows with `quality_status == "validated"` are merged.** None exist.
+  `--include-unvalidated` is for pipeline testing only, never for model training.
+- Keep validation and test sets real-only.
+
+### 8.5 Results and limitations
+- **ICBHI spectrogram GAN pilot** (1000 steps, 3406 GAN-train cycles from 65 patients): the best
+  checkpoint passes **3 of 6** pre-registered criteria.
+  - Passed: class conditioning, no near-copies, stability.
+  - Failed: diversity, acoustic descriptors, Fréchet distance (21.1 vs ≤ 6.06).
+  - **Realistic generation is not demonstrated.**
+- **Waveform GAN:** no configuration showed reproducible class conditioning. It is kept as a
+  documented negative result.
+- **No downstream classification gain from GAN augmentation has been demonstrated**; no such
+  experiment has been run.
+- **SPRSound:** preprocessing, splits (all four tasks, both protocols), real-only manifests,
+  reconstruction and feature compatibility were verified on the real dataset. The GAN had only a
+  2-step smoke test: no training and no quality evaluation.
+  - The strict protocol keeps only 72-76 of 243-251 training patients, because the 2022
+    intra-patient test set shares all its patients with training.
+  - SPRSound audio is 8 kHz, so the upper half of the spectrogram is empty.
+  - The team must agree on the task and the protocol.
+- **ICBHI:** one official-train recording (11 cycles) is skipped by this module because of a
+  device-token mismatch with the split file. A fix is proposed but not applied
+  (`docs/module1_part2_gan.md` §3).
+
+**Detailed documentation:** [`docs/module1_part2_specgan.md`](docs/module1_part2_specgan.md)
+(final approach, results, integration, SPRSound) and
+[`docs/module1_part2_gan.md`](docs/module1_part2_gan.md) (waveform GAN record).

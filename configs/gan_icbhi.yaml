@@ -1,0 +1,75 @@
+# ---------------------------------------------------------------
+# Module 1 Part 2: conditional WaveGAN (WGAN-GP) for ICBHI minority-class waveform synthesis.
+# Relative paths are resolved from the project root. All outputs are git-ignored.
+# Override any key from the CLI:  --set train.batch_size=4 data.protocol=official
+# ---------------------------------------------------------------
+seed: 42
+
+data:
+  # Recovered Module 1 outputs (sequential re-run, configs/preprocess_recovered.yaml).
+  # The original data/processed folder is left untouched.
+  processed_root: data/processed_recovered
+  manifest_train: icbhi/cycle/manifest_train.csv   # the ONLY manifest the GAN reads
+  preprocess_config: configs/preprocess_recovered.yaml  # to locate the official split file
+  splits_dir: data/splits/icbhi
+  synthetic_root: data/synthetic
+  # strict   : official train minus patients who also appear in the official test partition
+  # official : official train partition as published (benchmark-comparable, not patient-disjoint)
+  protocol: strict
+  val_fraction: 0.15          # share of eligible TRAINING patients held out for validation
+  split_seed: 42
+  split_candidates: 20000     # seeded random-search candidates for the stratified patient split
+  classes: [Normal, Crackle, Wheeze, Both]   # order must match label_id in the manifests
+  sample_len: 128000          # 8 s @ 16 kHz
+  sr: 16000
+  normalize: peak             # applied to generated samples (same as Module 1)
+
+model:
+  latent_dim: 100
+  embed_dim: 16
+  # Reduced widths for a 4 GB GPU (original WaveGAN, d=64, would be [1024,512,256,128,64]).
+  g_channels: [256, 128, 64, 32, 16]   # generator input widths of the 5 upsampling stages
+  d_channels: [16, 32, 64, 128, 256]   # critic output widths of the 5 strided conv layers
+  kernel_size: 25
+  init_len: 125               # 125 * 4^5 = 128000
+  upsample: 4                 # generator upsampling factor == critic stride
+  phase_shuffle: 2
+  # Improvement options (defaults = original pilot architecture; see docs/module1_part2_gan.md)
+  g_upsample_mode: nearest    # nearest | linear
+  g_cond: input               # input (embedding concatenated to z) | film (+ FiLM at every stage)
+  post_filter: 0              # 0 = off | odd FIR length of a learned post-filter (e.g. 513)
+  d_pool: flatten             # flatten | mean (time-averaged critic features)
+  aux_head: false             # true: auxiliary class head on time-pooled critic features (AC-GAN)
+
+train:
+  batch_size: 2               # start small; raise only after python -m src.gan.memprobe
+  n_critic: 5
+  gp_lambda: 10.0
+  lr_g: 1.0e-4
+  lr_d: 1.0e-4
+  betas: [0.5, 0.9]
+  ema_decay: 0.999
+  ema_warmup: false           # true: decay_t = min(ema_decay, (1+t)/(10+t))
+  aux_weight: 1.0             # weight of the auxiliary CE terms; used only if model.aux_head
+  aux_balance: none           # none (fixed aux_weight) | grad_norm (adaptive, see losses.GradBalancer)
+  aux_target_ratio: 0.5       # grad_norm: ||grad class|| = ratio * ||grad adversarial|| at reference layer
+  aux_weight_min: 1.0         # grad_norm: bounds on the adaptive weight
+  aux_weight_max: 10000.0
+  aux_balance_ema: 0.9        # grad_norm: EMA smoothing of the adaptive weight
+  balanced_sampling: true     # each class drawn equally often for the GAN
+  max_steps: 100000           # generator steps (each = n_critic critic steps + 1 G step)
+  log_every: 50
+  sample_every: 1000
+  samples_per_class: 2
+  save_audio: true            # monitoring clips in runs/<run>/samples (git-ignored)
+  ckpt_every: 500
+  keep_every: 5000
+  num_workers: 0              # 0 = exactly reproducible resume on Windows
+  device: auto                # auto | cpu
+  cudnn_benchmark: true
+  out_dir: runs/gan
+  ckpt_dir: checkpoints/gan
+
+runtime:
+  cache_dir: runs/.cache      # MPLCONFIGDIR / CUDA_CACHE_PATH / TORCH_HOME (kept off C:)
+  prevent_sleep: true         # request no system sleep while training (process-scoped only)
