@@ -9,10 +9,15 @@
   and stability. It fails diversity, acoustic descriptors and fidelity (§8).
 - Realistic generation is **not supported by the evidence**.
 - Any benefit to downstream classification is **unknown**: no downstream experiment has been run.
-- SPRSound is **implemented at code level and tested only on fake SPRSound-like data**.
-  It covers the task registry, the patient-disjoint split, training, generation and integration.
-  The dataset is not installed in this workspace (`data/raw/SPRSound` is empty), so no SPRSound
-  preprocessing check, split, training or evaluation has been run on real data (§10).
+- SPRSound is **implemented and verified on the real dataset** (§10):
+  - the raw release audit, Member 1's preprocessing and its outputs;
+  - splits for all four tasks under both protocols;
+  - real-only manifests;
+  - representation and feature compatibility;
+  - a 2-step GAN smoke test.
+
+  **No SPRSound GAN has been trained or evaluated.** The task and the protocol are still team
+  decisions.
 - No synthetic dataset has been produced. The only synthetic files are evaluation
   clips and two 8-cycle pipeline-test previews marked `quality_status=unvalidated`, which stay local.
 
@@ -185,14 +190,18 @@ python -m src.specgan.integration --out data/merged/manifest_gan_train_real_only
 python -m src.specgan.integration --synthetic-dir <dir> --out <merged.csv>   # + VALIDATED synthetic only
 python -m pytest -q --basetemp=runs/.cache/pytest tests/
 
-# ---- SPRSound (after installing the data, §10); <T> = 1-1 | 1-2 | 2-1 | 2-2 (team decision)
+# ---- SPRSound (§10); <T> = 1-1 | 1-2 | 2-1 | 2-2 (team decision)
 python -m src.verify_data                                   # Member 1: expects 1949 / 734 / 871
-python -m src.preprocess --dataset sprsound                 # Member 1's preprocessing, unchanged
+python -m src.specgan.sprsound_check                        # aggregate raw-release audit (headers + json)
+python -m src.preprocess --dataset sprsound --workers 1     # Member 1's preprocessing, unchanged (~2 min)
+python -m src.specgan.sprsound_validate                     # arrays, labels, all task splits, representation
 python -m src.specgan.protocols --config configs/specgan_sprsound.yaml --set data.task=<T>
 python -m src.specgan.integration --config configs/specgan_sprsound.yaml --set data.task=<T> \
     --out data/merged/sprsound_task<T>_real_only.csv        # real-only training manifest
 # training / generation only after SPRSound criteria are pre-registered (§10):
 python -m src.specgan.train --config configs/specgan_sprsound.yaml --set data.task=<T> --run-name <run>
+python -m src.specgan.contract_check --config configs/specgan_sprsound.yaml --set data.task=<T> \
+    --synthetic-dir data/synthetic_specgan_preview/sprsound/<level>/<run>_s<step>_seed<seed>
 ```
 
 Outputs, all gitignored and on E:
@@ -332,10 +341,11 @@ conditioning, but its breathing structure is no better. Neither model is suitabl
    float32, peak-normalised; ICBHI label ids 0-3, SPRSound ids in the task's class order). Noise, time-shift or VTLP augmentation and
    the Mel/MFCC/CQT branch can consume them without code changes.
 
-## 10. SPRSound (implemented and unit-tested; NOT validated on real data)
+## 10. SPRSound (verified on the real dataset; no GAN trained)
 
-**Data availability (this workspace):** not installed. `data/raw/SPRSound` is empty; in Member 1's
-repository it is a bare gitlink without a `.gitmodules` URL. No processed SPRSound data exists.
+**Data availability:** the official release is installed under `data/raw/SPRSound`
+(BioCAS2022 + BioCAS2023). It is not tracked by Git: the folder is Member 1's gitlink path, so
+Git refuses to stage files inside it, and `/data/**` is gitignored as well.
 
 **Source:** the official SPRSound release by the SJTU Yongfu research group, licensed CC-BY-4.0:
 https://github.com/SJTU-YONGFU-RESEARCH-GRP/SPRSound. Clone or download it and copy the folders
@@ -394,18 +404,112 @@ class, weight or diagnostic CNN is reused.
   - validation patients refused.
 - Evaluation refuses SPRSound.
 
-**Not done / still required (no real data):**
-1. Install the data; run Member 1's verification and preprocessing.
-2. The team fixes `data.task`. Build the split and inspect `split_summary.json`: class and
-   patient counts, and which classes are validation-optional.
-3. Check that the 256 × 1000 representation suits SPRSound. Event segments are mostly far
-   shorter than 8 s and circularly padded, so a GAN would mostly learn the padding pattern.
-   Event-level synthesis may need shorter clips, which is a team decision.
-4. A SPRSound diagnostic classifier (trained on SPRSound GAN-train, selected on SPRSound
-   validation) and new pre-registered criteria. `src.specgan.evaluate` deliberately raises
+### Real-data verification results
+
+All results below are aggregate. Detailed JSON is kept locally in `runs/sprsound_check/`
+(gitignored).
+
+**Raw release** (`src.specgan.sprsound_check`; Member 1's `verify_data` reports OK):
+
+| split | wav / json | patients | record labels (N / CAS / DAS / CAS&DAS / PQ) | events |
+|---|---|---|---|---|
+| train (BioCAS2022) | 1949 / 1949 | 251 | 1303 / 126 / 248 / 95 / 177 | 6656 |
+| test2022 (inter 355 + intra 379 json) | 734 / 734 | 203 | 482 / 107 / 99 / 36 / 10 | 2433 |
+| test2023 | 871 / 871 | 93 | 539 / 135 / 133 / 21 / 43 | 3124 |
+
+Release integrity:
+- No missing pairs, duplicate stems, unreadable WAVs or invalid JSON.
+- No bad file names, unknown record or event labels, or missing `record_annotation`.
+- No events with bad start/end times or ending after the audio.
+- **All audio is 8 kHz, mono, PCM16.** Recordings last 9.2-15.4 s (median 9.2 s); a few test2023
+  files are shorter.
+- Training events per class: Normal 5159, Fine Crackle 912, Wheeze 452, Coarse Crackle 49,
+  Rhonchi 39, Wheeze+Crackle 30, Stridor 15. Event durations: median 1.2 s, p95 2.3 s, max 7.2 s.
+
+Patient overlap with train:
+- test2022 *intra*: 162 of its 162 patients, by design.
+- test2022 *inter*: 0 of 41.
+- test2023: 0.
+
+**Member 1's preprocessing** (`python -m src.preprocess --dataset sprsound --workers 1`, unmodified):
+- Exit 0, with 0 warnings and 0 skipped items. ICBHI outputs were not touched.
+- Output counts equal the raw annotation counts:
+  - events 6656 / 2433 / 3124;
+  - records 1949 / 734 / 871 for train / test2022 / test2023.
+- **All 15,767 arrays** are 128000-sample float32, finite and peak-normalised to 1, with 0 silent.
+- Labels:
+  - `label_name` uses Member 1's vocabulary;
+  - `label_id` follows the class order in `src/labels.py`;
+  - `label_binary` and `label_3class` are consistent with `spr_event_binary` and `spr_record_3class`.
+- The test2022 `subset` column is filled (inter/intra).
+- Every event clip is circularly padded (median original length 1.2 s). Almost every record is
+  truncated to the first 8 s.
+- Member 1's own real-data test (`tests/test_preprocessing.py`) now runs and passes.
+
+**Splits** (`split_summary.json` per task and protocol; validation fraction 15%, seed 42; all
+splits have 0 train/val patient overlap and conserve all rows):
+
+| task / protocol | GAN-train rows (patients) | val rows (patients) | excluded rows (patients) | train-test patient overlap |
+|---|---|---|---|---|
+| 1-1 strict | 1880 (72) | 335 (13) | 4441 (158) | 0 |
+| 1-1 official | 5658 (207) | 998 (36) | 0 | 132 |
+| 1-2 strict | 1855 (72) | 360 (13) | 4441 (158) | 0 |
+| 1-2 official | 5584 (207) | 1072 (36) | 0 | 135 |
+| 2-1 strict | 537 (76) | 92 (13) | 1320 (162) | 0 |
+| 2-1 official | 1656 (213) | 293 (38) | 0 | 135 |
+| 2-2 strict | 529 (76) | 100 (13) | 1320 (162) | 0 |
+| 2-2 official | 1657 (213) | 292 (38) | 0 | 140 |
+
+GAN-train class counts:
+- **Task 1-2, strict:** Normal 1702, Fine Crackle 79, Wheeze 54, Rhonchi 11, Wheeze+Crackle 6,
+  Coarse Crackle 2, Stridor 1. Stridor (1 patient) is train-only.
+- **Task 1-2, official:** Normal 4259, Fine Crackle 796, Wheeze 414, Coarse Crackle 41, Rhonchi 36,
+  Wheeze+Crackle 24, Stridor 14.
+- **Task 2-2, strict:** Normal 423, Poor Quality 38, DAS 35, CAS 23, CAS & DAS 10.
+- **Task 2-2, official:** Normal 1107, DAS 211, Poor Quality 151, CAS 106, CAS & DAS 82.
+
+**Protocol consequence: a team decision.** The *official benchmark* protocol trains on all of
+BioCAS2022 train. Its intra-patient test set therefore shares every one of its patients with
+training; only the inter-patient set and test2023 are patient-independent. The *strict* protocol
+removes those 162 patients, about 65% of the training patients. That leaves too few examples to
+train or evaluate a GAN for the rarest Task 1-2 classes.
+
+Rules for both protocols:
+- Under the official protocol, Member 3 should use Member 1's manifests directly.
+  `src.specgan.integration` (synthetic merging) is strict-only on purpose: synthetic data from a
+  GAN trained on intra-test patients would leak into the intra-patient evaluation.
+- Real-only strict manifests were built and checked for all four tasks: rows as above, split
+  `train` only, 0 test paths, 0 format violations. Outputs are in
+  `data/merged/sprsound_task<T>_real_only.csv`.
+
+**Representation** (`sprsound_validate`; 13 Task 1-2 and 10 Task 2-2 training clips covering
+every class):
+- GAN tensor 1 × 256 × 1000, range [-1, 0.87].
+- Griffin-Lim reconstructions are 128000-sample float32, finite, with peak exactly 1.
+- STFT/Mel/MFCC/CQT/time-stretch features of both originals and reconstructions have the same
+  shapes and dtypes as an ICBHI cycle.
+- **However, 96-99.7% of the 4-8 kHz bins sit at the log floor**, because the source is 8 kHz.
+  About half the GAN tensor carries no information for SPRSound.
+
+**GAN smoke test (not an experiment):** Task 1-2, strict, 2 training steps, on GPU under the
+resource watchdog.
+- Losses are finite; peak GPU memory 1.37 GB allocated.
+- One clip per class was generated (7 clips); they pass `contract_check` (`all_ok`).
+  - Manifest: null `patient_id`, correct `label_binary`, `quality_status=unvalidated`.
+- The default merge excluded all 7. These clips are noise from an untrained model, kept only
+  locally as a pipeline check (`data/synthetic_specgan_preview/sprsound/...`).
+
+**Still required before any SPRSound GAN experiment:**
+1. The team fixes `data.task` and the protocol (see the consequence above).
+2. Representation decision for SPRSound:
+   - 8 kHz source, so the upper half of the spectrogram is empty;
+   - events of about 1.2 s padded to 8 s, so an event-level GAN would mostly learn the padding.
+   - Options are a band-limited or shorter-clip variant. That is a design change, not made here.
+3. A SPRSound diagnostic classifier (trained on SPRSound GAN-train, selected on SPRSound
+   validation) and pre-registered criteria. `src.specgan.evaluate` deliberately raises
    `NotImplementedError` for SPRSound until these exist.
-5. Only then a bounded pilot. No SPRSound GAN has been trained and no SPRSound synthetic audio
-   exists.
+4. Only then a bounded pilot. No SPRSound GAN has been trained, and no usable SPRSound synthetic
+   audio exists.
 
 ## 11. Limitations
 
@@ -427,6 +531,6 @@ class, weight or diagnostic CNN is reused.
    insufficient.
 3. Optional, only by team decision: resume this run beyond 1000 steps. Set a new step limit in
    advance and keep the same `criteria.json`. Nothing in §8 guarantees improvement.
-4. SPRSound: install the data and fix the task (§10). Member 3 can then use the real-only
-   SPRSound manifest immediately; GAN work for SPRSound stays optional and needs its own
-   criteria first.
+4. SPRSound: the team fixes the task and the protocol (§10). Member 3 can use Member 1's
+   SPRSound manifests, or the strict real-only manifests, immediately. GAN work for SPRSound
+   stays optional and needs a representation decision and its own criteria first.

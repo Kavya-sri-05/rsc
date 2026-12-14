@@ -18,7 +18,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from ..gan.synthetic import REAL_COLUMNS, label_ids_consistent, validate_synthetic_manifest
+from ..gan.synthetic import (CORE_COLUMNS, REAL_COLUMNS, label_ids_consistent,
+                             validate_synthetic_manifest)
 from ..gan.utils import project_path, write_json
 
 
@@ -35,7 +36,9 @@ def check(syn_dir: Path, real_example: np.ndarray, classes: list[str], sr: int =
           length: int = 128000) -> dict:
     df = pd.read_csv(syn_dir / "manifest_train_synthetic.csv")
     validate_synthetic_manifest(df)
-    res = {"n_rows": len(df), "manifest_has_all_real_columns": set(REAL_COLUMNS) <= set(df.columns),
+    # ICBHI: every real ICBHI column; other datasets: Member 1's dataset-independent columns
+    required = REAL_COLUMNS if set(df["dataset"]) <= {"icbhi"} else CORE_COLUMNS
+    res = {"n_rows": len(df), "manifest_has_all_real_columns": set(required) <= set(df.columns),
            "label_ids_consistent": label_ids_consistent(df, classes),
            "patient_id_all_null": bool(df["patient_id"].isna().all()),
            "split_values": sorted(set(df["split"])), "sample_id_unique": bool(df["sample_id"].is_unique)}
@@ -61,10 +64,12 @@ def check(syn_dir: Path, real_example: np.ndarray, classes: list[str], sr: int =
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--synthetic-dir", required=True)
+    ap.add_argument("--config", default=None)
+    ap.add_argument("--set", nargs="*", default=[])
     a = ap.parse_args()
     from .train import load_config
     from ..gan.splits import load_split
-    cfg = load_config(None, ["data.protocol=strict"])
+    cfg = load_config(a.config, [*a.set, "data.protocol=strict"])
     gan_train, _, _ = load_split(cfg)
     real = np.load(project_path(cfg["data"]["processed_root"]) / gan_train["npy_path"].iloc[0])
     syn_dir = Path(a.synthetic_dir)
