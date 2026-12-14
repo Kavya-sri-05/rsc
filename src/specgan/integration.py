@@ -2,6 +2,8 @@
 
     python -m src.specgan.integration --out data/merged/manifest_gan_train_real_only.csv      # real only
     python -m src.specgan.integration --synthetic-dir <dir> [<dir> ...] --out <merged.csv>    # + validated
+    python -m src.specgan.integration --config configs/specgan_sprsound.yaml --set data.task=1-2 \
+        --out data/merged/sprsound_task1-2_real_only.csv                                      # SPRSound
 
 DEFAULT = SAFE: only synthetic rows with quality_status == "validated" are merged; rows that are
 unvalidated (or come from a manifest without that column, e.g. the waveform GAN) are dropped
@@ -9,7 +11,8 @@ and counted. ``--include-unvalidated`` exists only for pipeline testing and must
 for model training. With no --synthetic-dir the output is the real strict-train manifest with
 the extra columns, so downstream code can use one loader with or without synthetic data.
 
-For downstream members (Member 3 onward). Real rows come from the strict GAN-train split,
+For downstream members (Member 3 onward). Works for ICBHI (default config) and SPRSound
+(--config configs/specgan_sprsound.yaml, explicit data.task). Real rows come from the strict GAN-train split,
 i.e. the patient-disjoint training partition; validation and official-test patients are
 never included. Synthetic rows come from manifest_train_synthetic.csv files written by
 src.specgan.generate (or src.gan.generate). The merged manifest:
@@ -100,21 +103,25 @@ def summary(df: pd.DataFrame) -> dict:
 
 
 def main() -> None:
-    from ..config import load_config as load_preprocess_config
-    from ..gan.splits import load_split, official_partition_patients
+    from ..gan.splits import load_split
+    from .protocols import official_test_patients
     from .train import load_config
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--config", default=None,
+                    help="default configs/specgan_icbhi.yaml; configs/specgan_sprsound.yaml "
+                         "needs --set data.task=<1-1|1-2|2-1|2-2>")
+    ap.add_argument("--set", nargs="*", default=[])
     ap.add_argument("--synthetic-dir", nargs="*", default=[])
     ap.add_argument("--out", required=True)
     ap.add_argument("--include-unvalidated", action="store_true",
                     help="pipeline testing only; never for model training")
     a = ap.parse_args()
-    cfg = load_config(None, ["data.protocol=strict"])
+    cfg = load_config(a.config, [*a.set, "data.protocol=strict"])
     d = cfg["data"]
     gan_train, val, _ = load_split(cfg)
-    pcfg = load_preprocess_config(project_path(d["preprocess_config"]))
-    test_p = official_partition_patients(project_path(pcfg["paths"]["icbhi_dir"]),
-                                         pcfg["icbhi"]["split_file_name"])["test"]
+    test_p = official_test_patients(cfg)
+    if not test_p:
+        raise RuntimeError("no official test patient IDs found; cannot verify leakage")
     forbidden = set(val["patient_id"].astype(str)) | {str(p) for p in test_p}
     out = merge_training_manifest(gan_train, project_path(d["processed_root"]),
                                   [Path(x) for x in a.synthetic_dir], list(d["classes"]), forbidden,

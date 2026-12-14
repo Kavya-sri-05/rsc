@@ -9,14 +9,19 @@
   and stability. It fails diversity, acoustic descriptors and fidelity (§8).
 - Realistic generation is **not supported by the evidence**.
 - Any benefit to downstream classification is **unknown**: no downstream experiment has been run.
-- SPRSound is **partially implemented**: manifest/provenance helpers only. No preprocessed data,
-  split function or experiments exist (§10).
+- SPRSound is **implemented at code level and tested only on fake SPRSound-like data**.
+  It covers the task registry, the patient-disjoint split, training, generation and integration.
+  The dataset is not installed in this workspace (`data/raw/SPRSound` is empty), so no SPRSound
+  preprocessing check, split, training or evaluation has been run on real data (§10).
 - No synthetic dataset has been produced. The only synthetic files are evaluation
   clips and two 8-cycle pipeline-test previews marked `quality_status=unvalidated`, which stay local.
 
-**Member 3 does not need the GAN to proceed.** Use Member 1's preprocessed ICBHI arrays and
-manifests exactly as before (`data/processed_recovered/icbhi/cycle/manifest_{train,test}.csv`,
-or `data/processed/...`). No GAN checkpoint, synthetic audio or extra dependency is required.
+**Member 3 does not need the GAN to proceed, for either dataset.** Use Member 1's preprocessed
+arrays and manifests exactly as before:
+- ICBHI: `data/processed_recovered/icbhi/cycle/manifest_{train,test}.csv`, or `data/processed/...`.
+- SPRSound, after Member 1's preprocessing: `data/processed/sprsound/<event|record>/manifest_<split>.csv`.
+
+No GAN checkpoint, synthetic audio or extra dependency is required.
 `requirements-gan.txt` (torch) is only needed to run this module.
 
 If a single loader for real and synthetic rows is wanted later, see §9. Its default is
@@ -120,9 +125,12 @@ peak-normalise.
 | `evaluate.py` | real / Griffin-Lim-real references, pre-registered criteria, checkpoint evaluation |
 | `generate.py` | synthetic cycles + provenance manifest (`quality_status` column) |
 | `contract_check.py` | downstream input-contract check (format, manifest, STFT/Mel/MFCC/CQT/time-stretch) |
-| `integration.py` | optional, leakage-checked merge of real strict-train and synthetic manifests |
+| `integration.py` | optional, leakage-checked merge of real strict-train and synthetic manifests (ICBHI or SPRSound) |
+| `protocols.py` | dataset dispatch: split building and official-test patient IDs (ICBHI / SPRSound) |
+| `sprsound.py` | SPRSound task registry (Tasks 1-1/1-2/2-1/2-2 from `src/labels.py`), patient-disjoint split |
 | `memprobe.py` | measured GPU memory per batch size |
 | `configs/specgan_icbhi.yaml` | all settings (data/split identical to the waveform GAN) |
+| `configs/specgan_sprsound.yaml` | SPRSound: same model/representation, own output folders, `data.task` required |
 
 **STFT <-> GAN tensor conversion** (`spectral.py`, tested in `tests/test_specgan.py`):
 - STFT log-spectrogram: (B, 257, 1001). Bins 0-256 cover 0-8000 Hz; frames 0-1000 cover 0-8 s.
@@ -176,6 +184,15 @@ python -m src.specgan.contract_check --synthetic-dir data/synthetic_specgan_prev
 python -m src.specgan.integration --out data/merged/manifest_gan_train_real_only.csv       # real only
 python -m src.specgan.integration --synthetic-dir <dir> --out <merged.csv>   # + VALIDATED synthetic only
 python -m pytest -q --basetemp=runs/.cache/pytest tests/
+
+# ---- SPRSound (after installing the data, §10); <T> = 1-1 | 1-2 | 2-1 | 2-2 (team decision)
+python -m src.verify_data                                   # Member 1: expects 1949 / 734 / 871
+python -m src.preprocess --dataset sprsound                 # Member 1's preprocessing, unchanged
+python -m src.specgan.protocols --config configs/specgan_sprsound.yaml --set data.task=<T>
+python -m src.specgan.integration --config configs/specgan_sprsound.yaml --set data.task=<T> \
+    --out data/merged/sprsound_task<T>_real_only.csv        # real-only training manifest
+# training / generation only after SPRSound criteria are pre-registered (§10):
+python -m src.specgan.train --config configs/specgan_sprsound.yaml --set data.task=<T> --run-name <run>
 ```
 
 Outputs, all gitignored and on E:
@@ -305,29 +322,90 @@ conditioning, but its breathing structure is no better. Neither model is suitabl
      training patients, or the synthetic data can leak information.
 3. Keep validation and test sets real-only. Never put synthetic rows in a patient-wise split; the
    null patient_id makes them easy to filter.
-4. Synthetic waveforms match Member 1's format exactly (16 kHz, 8 s, 128000 samples, mono,
-   float32, peak-normalised, ICBHI label ids 0-3). Noise, time-shift or VTLP augmentation and
+4. SPRSound uses the same interface: run the integration command with
+   `--config configs/specgan_sprsound.yaml --set data.task=<T>` (§7). The real rows are the strict
+   SPRSound GAN-train split for that task. Validation patients and every patient in any official
+   test set are excluded, and test2022/test2023 stay untouched for evaluation. For Tasks 1-1 and 2-1,
+   `label_id`/`label_name` hold the task label and Member 1's fine label is kept in
+   `label_id_native`/`label_name_native`.
+5. Synthetic waveforms match Member 1's format exactly (16 kHz, 8 s, 128000 samples, mono,
+   float32, peak-normalised; ICBHI label ids 0-3, SPRSound ids in the task's class order). Noise, time-shift or VTLP augmentation and
    the Mel/MFCC/CQT branch can consume them without code changes.
 
-## 10. SPRSound (code review only, not experimentally validated)
+## 10. SPRSound (implemented and unit-tested; NOT validated on real data)
 
-Done now:
-- The synthetic manifest helpers (`src/gan/synthetic.py`) are dataset-aware: `dataset`, `level`
-  and dataset-specific label columns (e.g. `label_binary` for SPRSound events).
-- The validator checks Member 1's dataset-independent core columns for non-ICBHI data.
-- `generate.py` reads `data.dataset`, `data.level` and `data.synthetic_label_columns` from config.
-- ICBHI behaviour and sample IDs are unchanged (tested).
+**Data availability (this workspace):** not installed. `data/raw/SPRSound` is empty; in Member 1's
+repository it is a bare gitlink without a `.gitmodules` URL. No processed SPRSound data exists.
 
-Still required before any SPRSound run:
-1. Member 1 must run SPRSound preprocessing. No processed SPRSound data exists yet.
-2. A SPRSound split function. Official train vs test2022/test2023 patient overlap and validation
-   patients are needed; `splits.py` is ICBHI-specific (official split file).
-3. Choose the class set: 7 event classes (Task 1-2) or record classes (Task 2-x), and set
-   `data.classes` and `data.synthetic_label_columns`.
-4. SPRSound event segments are much shorter than 8 s and circularly padded. Check that the
-   256 × 1000 representation still suits them.
-5. A SPRSound diagnostic classifier and new pre-registered criteria. The ICBHI diagnostic CNN
-   does not transfer.
+**Source:** the official SPRSound release by the SJTU Yongfu research group, licensed CC-BY-4.0:
+https://github.com/SJTU-YONGFU-RESEARCH-GRP/SPRSound. Clone or download it and copy the folders
+so that Member 1's config (`configs/preprocess.yaml`) finds them:
+```
+data/raw/SPRSound/
+├── BioCAS2022/
+│   ├── train2022_wav/  train2022_json/          # 1949 recordings: the ONLY training data
+│   └── test2022_wav/   test2022_json/{inter_test_json,intra_test_json}/   # 734
+└── BioCAS2023/
+    └── test2023_wav/   test2023_json/           # 871
+```
+Then run `python -m src.verify_data` and `python -m src.preprocess --dataset sprsound`
+(Member 1's code, unchanged). The release also contains BioCAS2024/2025 test sets that Member 1's
+config does not list. If the team adds them as splits, they are automatically treated as test
+data by the leakage guard.
+
+**Classification task: a team decision, not made here.** `data.task` must be set explicitly, and
+every entry point refuses to run without it. Classes come from Member 1's `src/labels.py`. No ICBHI
+class, weight or diagnostic CNN is reused.
+
+| task | level | conditioning label | classes |
+|---|---|---|---|
+| 1-1 | event | `label_binary` | Normal, Adventitious |
+| 1-2 | event | `label_name` | Normal, Rhonchi, Wheeze, Stridor, Coarse Crackle, Fine Crackle, Wheeze+Crackle |
+| 2-1 | record | `label_3class` | Normal, Adventitious, Poor Quality |
+| 2-2 | record | `label_name` | Normal, CAS, DAS, CAS & DAS, Poor Quality |
+
+**Protocol** (`src/specgan/sprsound.py`; follows the official rule "for training, use the BioCAS 2022 training data"):
+- **Training pool:** Member 1's `train` split, i.e. BioCAS 2022 train.
+- **Test sets:** test2022 (inter/intra), test2023 and any later configured test year. They are
+  never loaded as audio and never used for training, validation, model selection or tuning.
+  Only their patient IDs are read, from file names and manifest `patient_id` values, to guard
+  against leakage.
+- **`strict` (default):** train patients who appear in any test set are removed. The 2022
+  intra-patient test set shares patients with train by design. Train, validation and test are
+  then fully patient-disjoint.
+  - `strict` refuses to run if no test patient IDs can be found.
+- **`official`:** the whole BioCAS 2022 train split is eligible. It is challenge-comparable but
+  not patient-disjoint.
+- **Validation:** 15% of the eligible patients, chosen by the same seeded patient-level stratified
+  search as ICBHI.
+  - Classes with fewer than two eligible patients (likely, e.g., Stridor) cannot be on both sides.
+  - They stay train-only and are listed in `split_summary.json["val_optional_classes"]`.
+- **Patient-ID handling:** IDs are compared in a canonical form, so leading zeros or float
+  parsing in CSVs cannot hide an overlap.
+
+**Verified (code level, `tests/test_specgan_sprsound.py`, fake data):**
+- Task resolution matches Member 1's labels.
+- Strict split excludes intra-patient and test2023 patients, with zero overlaps.
+- Coarse-task relabelling keeps the native labels.
+- Strict refuses to run without test IDs; a missing dataset gives an actionable error.
+- Tiny CPU train -> generate -> merge pipeline works:
+  - `dataset=sprsound`, `level=event`, null patient_id, `label_binary` set;
+  - unvalidated rows excluded by default;
+  - validation patients refused.
+- Evaluation refuses SPRSound.
+
+**Not done / still required (no real data):**
+1. Install the data; run Member 1's verification and preprocessing.
+2. The team fixes `data.task`. Build the split and inspect `split_summary.json`: class and
+   patient counts, and which classes are validation-optional.
+3. Check that the 256 × 1000 representation suits SPRSound. Event segments are mostly far
+   shorter than 8 s and circularly padded, so a GAN would mostly learn the padding pattern.
+   Event-level synthesis may need shorter clips, which is a team decision.
+4. A SPRSound diagnostic classifier (trained on SPRSound GAN-train, selected on SPRSound
+   validation) and new pre-registered criteria. `src.specgan.evaluate` deliberately raises
+   `NotImplementedError` for SPRSound until these exist.
+5. Only then a bounded pilot. No SPRSound GAN has been trained and no SPRSound synthetic audio
+   exists.
 
 ## 11. Limitations
 
@@ -349,4 +427,6 @@ Still required before any SPRSound run:
    insufficient.
 3. Optional, only by team decision: resume this run beyond 1000 steps. Set a new step limit in
    advance and keep the same `criteria.json`. Nothing in §8 guarantees improvement.
-4. SPRSound: see §10.
+4. SPRSound: install the data and fix the task (§10). Member 3 can then use the real-only
+   SPRSound manifest immediately; GAN work for SPRSound stays optional and needs its own
+   criteria first.

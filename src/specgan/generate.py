@@ -1,4 +1,4 @@
-"""Generate synthetic ICBHI cycles from a spectrogram-GAN checkpoint, with provenance.
+"""Generate synthetic ICBHI cycles / SPRSound clips from a spectrogram-GAN checkpoint, with provenance.
 
     python -m src.specgan.generate --checkpoint checkpoints/specgan/<run>/step_0001000.pt \
         --counts Crackle=8 Wheeze=8 Both=8 --seed 7 [--out-root data/synthetic_specgan_preview]
@@ -50,7 +50,7 @@ def generate(checkpoint: str | Path, counts: dict[str, int], seed: int, out_root
     g, _ = build_models(cfg)
     g.load_state_dict(ck["generator_ema" if use_ema else "generator"]); g = g.to(dev).eval()
 
-    out_dir = Path(out_root) / cfg["data"].get("dataset", "icbhi") / cfg["data"].get("level", "cycle")         / f"{run}_s{step}_seed{seed}"
+    out_dir = Path(out_root) / dataset / level / f"{run}_s{step}_seed{seed}"
     if (out_dir / "manifest_train_synthetic.csv").exists():
         raise FileExistsError(f"{out_dir} already exists; choose another seed")
     (out_dir / "train").mkdir(parents=True, exist_ok=True)

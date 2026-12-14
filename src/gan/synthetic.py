@@ -80,7 +80,8 @@ def make_rows(*, run: str, step: int, label_name: str, label_id: int, seed: int,
 
 def validate_synthetic_manifest(df: pd.DataFrame) -> None:
     """Raise if a synthetic manifest violates the schema / provenance rules."""
-    required = SYNTHETIC_COLUMNS if set(df.get("dataset", ["icbhi"])) <= {"icbhi"}         else CORE_COLUMNS + PROVENANCE_COLUMNS
+    is_icbhi = set(df.get("dataset", ["icbhi"])) <= {"icbhi"}
+    required = SYNTHETIC_COLUMNS if is_icbhi else CORE_COLUMNS + PROVENANCE_COLUMNS
     missing = set(required) - set(df.columns)
     if missing:
         raise ValueError(f"Missing columns: {sorted(missing)}")

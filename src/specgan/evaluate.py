@@ -60,6 +60,11 @@ class Reference:
         from .models import spec_config
         from .spectral import gan_to_waveform, stft, waveform_to_gan
 
+        if cfg["data"].get("dataset", "icbhi") != "icbhi":
+            raise NotImplementedError(
+                "quality evaluation uses the frozen ICBHI diagnostic CNN and ICBHI-calibrated "
+                "criteria; a SPRSound diagnostic classifier and pre-registered SPRSound criteria "
+                "(trained/derived on SPRSound GAN-train/val only) are required first")
         self.cfg, self.classes, self.sr = cfg, list(cfg["data"]["classes"]), int(cfg["data"]["sr"])
         self.sc, self.gl_iters = spec_config(cfg), int(cfg["spec"]["gl_iters"])
         gan_train, val, self.summary = load_split(cfg)

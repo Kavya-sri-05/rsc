@@ -70,9 +70,9 @@ def train(cfg: dict, run_name: str, resume: str | None = None) -> dict:
         keep_system_awake(True)
     import torch
 
-    from ..config import load_config as load_preprocess_config
     from ..gan.dataset import assert_training_only, make_loader
-    from ..gan.splits import load_split, official_partition_patients
+    from ..gan.splits import load_split
+    from .protocols import official_test_patients
     from .models import build_models, count_params, spec_config
     from .spectral import waveform_to_gan
 
@@ -89,9 +89,7 @@ def train(cfg: dict, run_name: str, resume: str | None = None) -> dict:
     gan_train, val, summary = load_split(cfg)
     test_patients = None
     if summary["protocol"] == "strict":
-        pcfg = load_preprocess_config(project_path(d["preprocess_config"]))
-        test_patients = official_partition_patients(
-            project_path(pcfg["paths"]["icbhi_dir"]), pcfg["icbhi"]["split_file_name"])["test"]
+        test_patients = official_test_patients(cfg)
     assert_training_only(gan_train, set(val["patient_id"].astype(str)), test_patients)
     fingerprint = _data_fingerprint(summary)
 
@@ -247,7 +245,10 @@ def train(cfg: dict, run_name: str, resume: str | None = None) -> dict:
 
 
 def load_config(path: str | None = None, overrides: list[str] | None = None) -> dict:
-    return load_gan_config(path or project_path(DEFAULT_CONFIG), overrides)
+    """Load a spectrogram-GAN config; SPRSound configs get their task-dependent data fields
+    (classes, level, manifest, splits dir) filled from ``data.task`` (src.specgan.sprsound)."""
+    from .sprsound import resolve_config
+    return resolve_config(load_gan_config(path or project_path(DEFAULT_CONFIG), overrides))
 
 
 def main() -> None:

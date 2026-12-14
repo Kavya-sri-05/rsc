@@ -69,7 +69,7 @@ def eligible_training_rows(train_df: pd.DataFrame, protocol: str,
 
 
 def choose_val_patients(df: pd.DataFrame, classes: list[str], val_fraction: float, seed: int,
-                        n_candidates: int = 20000, min_val_per_class: int = 1,
+                        n_candidates: int = 20000, min_val_per_class: int | np.ndarray = 1,
                         min_train_per_class: int = 1) -> tuple[list[str], dict]:
     """Seeded patient-level stratified random search.
 
@@ -93,7 +93,11 @@ def choose_val_patients(df: pd.DataFrame, classes: list[str], val_fraction: floa
     feasible = ((val_counts >= min_val_per_class) & (train_counts >= min_train_per_class)).all(1)
     if not feasible.any():
         raise RuntimeError("No candidate validation split satisfies the class constraints")
-    score = np.abs(frac - val_fraction).max(1)
+    # classes allowed to be absent from validation (min_val 0) do not drive the score
+    scored = np.broadcast_to(np.asarray(min_val_per_class) > 0, (len(classes),))
+    if not scored.any():
+        scored = np.ones(len(classes), bool)
+    score = np.abs(frac - val_fraction)[:, scored].max(1)
     score[~feasible] = np.inf
     best = int(np.argmin(score))                                  # first best -> deterministic
     val_patients = sorted(patients[cand[best]].tolist())
@@ -126,23 +130,38 @@ def split_dir(cfg: dict, protocol: str | None = None) -> Path:
 
 
 def build_splits(cfg: dict, protocol: str | None = None, write: bool = True) -> dict:
-    """Create GAN-train / validation manifests for one protocol and verify them."""
+    """Create ICBHI GAN-train / validation manifests for one protocol and verify them."""
     d = cfg["data"]
-    protocol = protocol or d["protocol"]
-    classes = list(d["classes"])
-    root = project_path(d["processed_root"])
-    manifest = root / d["manifest_train"]
-    train_df = pd.read_csv(manifest)
-
+    manifest = project_path(d["processed_root"]) / d["manifest_train"]
     pcfg = load_preprocess_config(project_path(d["preprocess_config"]))
     parts = official_partition_patients(project_path(pcfg["paths"]["icbhi_dir"]),
                                         pcfg["icbhi"]["split_file_name"])
-    test_patients = parts["test"]
+    return split_training_frame(cfg, pd.read_csv(manifest), manifest, parts["test"],
+                                protocol, write)
+
+
+def split_training_frame(cfg: dict, train_df: pd.DataFrame, manifest: Path,
+                         test_patients: set[str], protocol: str | None = None,
+                         write: bool = True, protocol_descriptions: dict | None = None,
+                         extra_summary: dict | None = None,
+                         val_optional_classes: list[str] | None = None) -> dict:
+    """Dataset-independent core: eligible rows -> patient-wise GAN-train / val split.
+
+    ``test_patients`` are the patient IDs of the dataset's held-out test partition(s); only the
+    IDs are needed. ``val_optional_classes`` may be absent from validation (classes with too
+    few patients to appear on both sides); every other class must be present in both parts.
+    """
+    d = cfg["data"]
+    protocol = protocol or d["protocol"]
+    classes = list(d["classes"])
+    descriptions = protocol_descriptions or PROTOCOL_DESCRIPTIONS
+    optional = set(val_optional_classes or [])
 
     eligible, excluded = eligible_training_rows(train_df, protocol, test_patients)
+    min_val = np.array([0 if c in optional else 1 for c in classes])
     val_patients, search = choose_val_patients(
         eligible, classes, d["val_fraction"], d["split_seed"],
-        n_candidates=d.get("split_candidates", 20000))
+        n_candidates=d.get("split_candidates", 20000), min_val_per_class=min_val)
     is_val = _pid(eligible["patient_id"]).isin(val_patients)
     gan_train, val = eligible[~is_val].copy(), eligible[is_val].copy()
 
@@ -152,7 +171,8 @@ def build_splits(cfg: dict, protocol: str | None = None, write: bool = True) -> 
         "val_test_patient_overlap": len(p_val & test_patients),
         "train_test_patient_overlap": len(p_tr & test_patients),
         "all_classes_in_train": all(v > 0 for v in _class_counts(gan_train, classes).values()),
-        "all_classes_in_val": all(v > 0 for v in _class_counts(val, classes).values()),
+        "all_classes_in_val": all(v > 0 for c, v in _class_counts(val, classes).items()
+                                  if c not in optional),
         "rows_conserved": len(gan_train) + len(val) + len(excluded) == len(train_df),
     }
     # hard guarantees (independent of protocol)
@@ -164,7 +184,7 @@ def build_splits(cfg: dict, protocol: str | None = None, write: bool = True) -> 
 
     summary = {
         "protocol": protocol,
-        "protocol_description": PROTOCOL_DESCRIPTIONS[protocol],
+        "protocol_description": descriptions[protocol],
         "processed_root": d["processed_root"],
         "source_manifest": d["manifest_train"],
         "source_manifest_sha256": file_sha256(manifest),
@@ -184,6 +204,10 @@ def build_splits(cfg: dict, protocol: str | None = None, write: bool = True) -> 
                                "val": _patients_per_class(val, classes)},
         "checks": checks,
     }
+    if optional:
+        summary["val_optional_classes"] = sorted(optional)
+    if extra_summary:
+        summary.update(extra_summary)
     if write:
         out = split_dir(cfg, protocol)
         out.mkdir(parents=True, exist_ok=True)
