@@ -2,8 +2,18 @@
 
 > Superseded as the module's final approach by the conditional spectrogram GAN (`docs/module1_part2_specgan.md`); this document is kept as the record of the waveform-GAN baseline and its negative result.
 
-Status: data pipeline, model, training loop and tests implemented. Only smoke tests have been
-run; **no full GAN training and no quality evaluation yet**.
+Status: **experiments completed; negative result.**
+- The data pipeline, model, resumable training, evaluation and tests are implemented.
+- Controlled 500-step comparisons (§8) and a gradient-balanced auxiliary-classifier run (§11) were
+  trained and evaluated with a frozen diagnostic CNN (real validation balanced accuracy 0.46).
+- **No configuration showed reproducible class conditioning.** Most runs assign every synthetic
+  clip to one class (balanced accuracy 0.25). The single exception (0.36) did not replicate, and the
+  auxiliary-classifier run failed its pre-registered gate at 200 steps.
+- Audio quality is also far from real: low envelope periodicity, energy concentrated at low
+  frequencies, and tonal artefacts.
+- All runs are short (≤ 500 steps), mostly single-seed, and run-to-run variability is large.
+- No synthetic audio from this model is approved for training, and no downstream classification
+  experiment has been run.
 
 ## 1. Environment
 
