@@ -1,0 +1,25 @@
+# ---------------------------------------------------------------
+# Module 1 Part 3: waveform augmentation (TRAINING data only).
+# ---------------------------------------------------------------
+seed: 42
+sr: 16000
+sample_len: 128000            # 8 s @ 16 kHz, same as configs/preprocess.yaml
+
+# Every augmented copy uses a random subset of these; at least one is always applied.
+noise:
+  prob: 0.5
+  snr_db: [10, 25]            # random SNR range; lower = noisier
+  snr_band_hz: [100, 2000]    # SNR is measured in this band (where crackles/wheezes live)
+  max_freq_hz:                # no noise above this. Lowered further, per clip, to half the
+    icbhi: 8000               # original recording's sample rate when the raw .wav is found
+    sprsound: 4000            # (configs/preprocess.yaml paths): a clip has no sound above
+                              # that, so noise there would mark it as augmented
+  env_dir: null               # optional folder of background .wav files (environmental noise)
+
+shift:
+  prob: 0.5
+  max_fraction: 0.5           # shift by up to +/- this fraction of the breath cycle
+
+stretch:
+  prob: 0.5
+  rate: [0.9, 1.1]            # < 1 slower/longer, > 1 faster/shorter; pitch unchanged
