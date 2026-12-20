@@ -354,3 +354,48 @@ x = np.load(f"{df.data_root[0]}/{df.npy_path[0]}")      # (128000,) float32
 **Detailed documentation:** [`docs/module1_part2_specgan.md`](docs/module1_part2_specgan.md)
 (final approach, results, integration, SPRSound) and
 [`docs/module1_part2_gan.md`](docs/module1_part2_gan.md) (waveform GAN record).
+
+---
+
+## 9. Module 1 Part 3: Waveform augmentation (Member 3)
+
+**Purpose:** noise addition, time shifting and time stretching of **training clips only**.
+Output keeps this module's format (16 kHz mono float32, 128000 samples, peak-normalised), so
+later modules load augmented clips with the same code as real ones.
+
+| Part | Implemented in |
+|---|---|
+| Noise, time shift, time stretch (WSOLA) | `src/augment/waveform.py` |
+| Generate augmented copies + manifest | `src/augment/generate.py` |
+| Listen to / plot each operation on one clip | `src/augment/preview.py` |
+| Parameters (SNR 10-25 dB, shift up to ±50% of the cycle, stretch 0.9-1.1) | `configs/augment.yaml` |
+| Tests (no dataset or GPU needed) | `tests/test_augment.py` |
+
+### 9.1 Commands (after the real-only manifest from 8.4)
+```bash
+python -m pytest -q tests/test_augment.py
+python -m src.augment.preview  --manifest data/merged/icbhi_real_only.csv --label Crackle
+python -m src.augment.generate --manifest data/merged/icbhi_real_only.csv --name icbhi_v1
+python -m src.augment.generate --manifest data/merged/icbhi_real_only.csv --name noise_only --ops noise   # ablation
+```
+Output: `data/augmented/<name>/` (`.npy` files + `manifest_train_augmented.csv`), gitignored.
+
+### 9.2 Using the output (Member 4 onward)
+- Every augmented row keeps its parent's `label_id`, `label_name` and `patient_id`; extra
+  columns: `augmented`, `parent_sample_id`, `aug_ops`, `aug_stretch_rate`, `aug_shift_sec`,
+  `aug_snr_db`, `aug_noise_max_hz`.
+- Load a row with `np.load(f"{row.data_root}/{row.npy_path}")`. Train on real + augmented by
+  concatenating `data/merged/icbhi_real_only.csv` and the augmented manifest.
+- Validation and test sets stay real-only; the generator refuses rows whose `split` is not `train`.
+- If validated GAN samples become available, rerun `generate` on the merged manifest. No code change is needed.
+
+### 9.3 Results
+- ICBHI (strict split, real only): 3,417 training cycles → 3,417 augmented copies
+  (Normal 1,735, Crackle 1,014, Wheeze 412, Both 256); about 2 minutes on a laptop CPU.
+- Noise is kept below half of each recording's original sample rate (read from the raw .wav),
+  so augmented clips carry no high-frequency "augmented" cue.
+- No effect on classification accuracy has been measured yet.
+
+**Detailed documentation:** [`docs/module1_part3_augmentation.md`](docs/module1_part3_augmentation.md)
+(design decisions, measurements, limitations).
+
