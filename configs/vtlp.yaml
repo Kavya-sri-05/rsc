@@ -1,0 +1,13 @@
+# Values not explicitly quantified in Dong et al. (2025) are implementation choices.
+audio:
+  target_sr: 16000
+  duration_sec: 8.0
+  dtype: float32
+
+vtlp:
+  f_hi_hz: 2000.0
+  alpha_range: [0.90, 1.10]
+  gain_range: [0.90, 1.10]
+  noise_std: 0.001
+  n_fft: 1024
+  hop_length: 256
